@@ -315,6 +315,63 @@ pub fn plain_words(l: &Lyrics) -> String {
 
 // ------------------------------------------------------------------- API client
 
+/// How closely a song's duration must match when searching NetEase, LRCLib, QQ Music, and KuGou.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug, Serialize, Deserialize)]
+pub enum MatchTolerance {
+    Strict,
+    #[default]
+    Balanced,
+    Loose,
+}
+
+impl MatchTolerance {
+    pub const ALL: [MatchTolerance; 3] = [
+        MatchTolerance::Strict,
+        MatchTolerance::Balanced,
+        MatchTolerance::Loose,
+    ];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            MatchTolerance::Strict => "strict",
+            MatchTolerance::Balanced => "balanced",
+            MatchTolerance::Loose => "loose",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|m| m.key() == key)
+    }
+
+    /// Maximum allowed duration difference in seconds.
+    pub fn max_diff(self, artist_match: bool) -> f32 {
+        match (self, artist_match) {
+            (MatchTolerance::Strict, true) => 8.0,
+            (MatchTolerance::Strict, false) => 4.0,
+            (MatchTolerance::Balanced, true) => 12.0,
+            (MatchTolerance::Balanced, false) => 6.0,
+            (MatchTolerance::Loose, true) => 20.0,
+            (MatchTolerance::Loose, false) => 10.0,
+        }
+    }
+
+    fn to_u8(self) -> u8 {
+        match self {
+            MatchTolerance::Strict => 0,
+            MatchTolerance::Balanced => 1,
+            MatchTolerance::Loose => 2,
+        }
+    }
+
+    fn from_u8(v: u8) -> Self {
+        match v {
+            0 => MatchTolerance::Strict,
+            2 => MatchTolerance::Loose,
+            _ => MatchTolerance::Balanced,
+        }
+    }
+}
+
 pub struct Client {
     http: reqwest::Client,
     jwt_file: PathBuf,
@@ -323,6 +380,8 @@ pub struct Client {
     /// When the Turnstile challenge last failed; it isn't retried for a while, so
     /// every new song doesn't start another WebView2.
     challenge_failed: std::sync::Mutex<Option<std::time::Instant>>,
+    /// Duration matching tolerance for search-based providers.
+    match_tolerance: std::sync::atomic::AtomicU8,
     /// The last few songs' lyrics, for replays and going back.
     recent: std::sync::Mutex<std::collections::VecDeque<(String, LyricsSet)>>,
 }
@@ -353,6 +412,21 @@ fn artist_matches(candidate: &str, target: &str) -> bool {
     c_low.contains(&t_low) || t_low.contains(&c_low)
 }
 
+fn artist_list(artist: &str) -> Vec<String> {
+    artist
+        .split(['/', ',', '&'])
+        .map(|s| clean_noise(&strip_brackets(s)))
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+fn any_artist_matches(candidate: &str, targets: &[String]) -> bool {
+    if targets.is_empty() {
+        return true;
+    }
+    targets.iter().any(|t| artist_matches(candidate, t))
+}
+
 impl Client {
     pub fn new(http: reqwest::Client, data_dir: &Path) -> Self {
         let jwt_file = data_dir.join("lyrics_jwt");
@@ -363,8 +437,20 @@ impl Client {
             webview_profile: data_dir.join("webview-lyrics"),
             jwt: tokio::sync::Mutex::new(cached),
             challenge_failed: Default::default(),
+            match_tolerance: std::sync::atomic::AtomicU8::new(MatchTolerance::default().to_u8()),
             recent: Default::default(),
         }
+    }
+
+    pub fn set_match_tolerance(&self, mode: MatchTolerance) {
+        let next = mode.to_u8();
+        if self.match_tolerance.swap(next, std::sync::atomic::Ordering::Relaxed) != next {
+            self.recent.lock().unwrap().clear();
+        }
+    }
+
+    fn match_tolerance(&self) -> MatchTolerance {
+        MatchTolerance::from_u8(self.match_tolerance.load(std::sync::atomic::Ordering::Relaxed))
     }
 
     /// Every source's lyrics for a song: the Better Lyrics stream, Unison, NetEase, LRCLib, QQ, KuGou,
@@ -485,7 +571,8 @@ impl Client {
 
     async fn fetch_netease(&self, q: &Query<'_>) -> anyhow::Result<Vec<Lyrics>> {
         let title_parts = clean_title_with_artist(q.song, q.artist);
-        let clean_artist = clean_noise(&strip_brackets(q.artist.split(['/', ',', '&']).next().unwrap_or(q.artist)));
+        let artists = artist_list(q.artist);
+        let clean_artist = artists.first().map(String::as_str).unwrap_or("");
         if title_parts.core.is_empty() && title_parts.full.is_empty() {
             return Ok(vec![]);
         }
@@ -508,7 +595,6 @@ impl Client {
         queries.dedup_by(|a, b| a.0 == b.0);
 
         let c_low = title_parts.core.to_lowercase();
-        let a_low = clean_artist.to_lowercase();
         let alt_low = title_parts.alt.as_ref().map(|s| s.to_lowercase());
         let full_low = title_parts.full.to_lowercase();
         let mut ranked: Vec<(f32, i64)> = Vec::new();
@@ -540,23 +626,23 @@ impl Client {
                 let name = s["name"].as_str().unwrap_or("").to_lowercase();
                 let clean_name = clean_noise(&strip_brackets(&name)).to_lowercase();
                 let dur = s["duration"].as_i64().unwrap_or(0);
-                let artist_match = if a_low.is_empty() {
+                let artist_match = if artists.is_empty() {
                     true
                 } else {
                     s["artists"]
                         .as_array()
-                        .map(|arr| arr.iter().filter_map(|a| a["name"].as_str()).any(|n| artist_matches(n, &clean_artist)))
+                        .map(|arr| arr.iter().filter_map(|a| a["name"].as_str()).any(|n| any_artist_matches(n, &artists)))
                         .unwrap_or(false)
                 };
 
                 // Reject candidate if searched without artist and singer does not match
-                if !has_artist && !a_low.is_empty() && !artist_match {
+                if !has_artist && !artists.is_empty() && !artist_match {
                     continue;
                 }
 
                 if target_ms > 0 && dur > 0 {
                     let diff_s = (dur - target_ms).abs() as f32 / 1000.0;
-                    let max_diff = if artist_match { 8.0 } else { 4.0 };
+                    let max_diff = self.match_tolerance().max_diff(artist_match);
                     if diff_s > max_diff {
                         continue;
                     }
@@ -658,8 +744,11 @@ impl Client {
 
     async fn fetch_lrclib(&self, q: &Query<'_>) -> anyhow::Result<Vec<Lyrics>> {
         let title_parts = clean_title_with_artist(q.song, q.artist);
-        let clean_artist_str = clean_noise(&strip_brackets(q.artist.split(['/', ',', '&']).next().unwrap_or(q.artist)));
-        let clean_artist = if clean_artist_str.is_empty() { q.main_artist } else { clean_artist_str.as_str() };
+        let artists = {
+            let list = artist_list(q.artist);
+            if list.is_empty() { artist_list(q.main_artist) } else { list }
+        };
+        let clean_artist = artists.first().map(String::as_str).unwrap_or("");
         let mut titles = vec![title_parts.core.clone()];
         if !q.bare_song.is_empty() && q.bare_song != title_parts.core {
             titles.push(q.bare_song.to_owned());
@@ -673,7 +762,6 @@ impl Client {
         titles.dedup();
 
         let c_low = title_parts.core.to_lowercase();
-        let a_low = clean_artist.to_lowercase();
         let alt_low = title_parts.alt.as_ref().map(|s| s.to_lowercase());
         let song_ms = q.duration.unwrap_or(0) as i32 * 1000;
         let target_s = q.duration.unwrap_or(0) as f32;
@@ -708,14 +796,10 @@ impl Client {
                 let t_clean = clean_noise(&strip_brackets(track)).to_lowercase();
                 let dur = item["duration"].as_f64().unwrap_or(0.0) as f32;
                 let item_artist = item["artistName"].as_str().unwrap_or("");
-                let artist_match = if a_low.is_empty() {
-                    true
-                } else {
-                    artist_matches(item_artist, &clean_artist)
-                };
+                let artist_match = any_artist_matches(item_artist, &artists);
 
                 if target_s > 10.0 && dur > 10.0 {
-                    let max_diff = if artist_match { 8.0 } else { 4.0 };
+                    let max_diff = self.match_tolerance().max_diff(artist_match);
                     if (dur - target_s).abs() > max_diff {
                         continue;
                     }
@@ -760,7 +844,8 @@ impl Client {
 
     async fn fetch_qq(&self, q: &Query<'_>) -> anyhow::Result<Vec<Lyrics>> {
         let title_parts = clean_title_with_artist(q.song, q.artist);
-        let clean_artist = clean_noise(&strip_brackets(q.artist.split(['/', ',', '&']).next().unwrap_or(q.artist)));
+        let artists = artist_list(q.artist);
+        let clean_artist = artists.first().map(String::as_str).unwrap_or("");
         if title_parts.core.is_empty() && title_parts.full.is_empty() {
             return Ok(vec![]);
         }
@@ -781,7 +866,6 @@ impl Client {
         queries.dedup_by(|a, b| a.0 == b.0);
 
         let c_low = title_parts.core.to_lowercase();
-        let a_low = clean_artist.to_lowercase();
         let alt_low = title_parts.alt.as_ref().map(|s| s.to_lowercase());
 
         for (query, has_artist) in queries {
@@ -818,22 +902,22 @@ impl Client {
                 let clean_name = clean_noise(&strip_brackets(name)).to_lowercase();
                 let dur = song["interval"].as_i64().unwrap_or(0) as f32;
 
-                let artist_match = if a_low.is_empty() {
+                let artist_match = if artists.is_empty() {
                     true
                 } else {
                     song["singer"]
                         .as_array()
-                        .map(|arr| arr.iter().filter_map(|s| s["name"].as_str()).any(|n| artist_matches(n, &clean_artist)))
+                        .map(|arr| arr.iter().filter_map(|s| s["name"].as_str()).any(|n| any_artist_matches(n, &artists)))
                         .unwrap_or(false)
                 };
 
                 // Reject candidate if searched without artist and singer does not match
-                if !has_artist && !a_low.is_empty() && !artist_match {
+                if !has_artist && !artists.is_empty() && !artist_match {
                     continue;
                 }
 
                 if target_s > 10.0 && dur > 10.0 {
-                    let max_diff = if artist_match { 8.0 } else { 4.0 };
+                    let max_diff = self.match_tolerance().max_diff(artist_match);
                     if (dur - target_s).abs() > max_diff {
                         continue;
                     }
@@ -901,7 +985,8 @@ impl Client {
 
     async fn fetch_kugou(&self, q: &Query<'_>) -> anyhow::Result<Vec<Lyrics>> {
         let title_parts = clean_title_with_artist(q.song, q.artist);
-        let clean_artist = clean_noise(&strip_brackets(q.artist.split(['/', ',', '&']).next().unwrap_or(q.artist)));
+        let artists = artist_list(q.artist);
+        let clean_artist = artists.first().map(String::as_str).unwrap_or("");
         if title_parts.core.is_empty() && title_parts.full.is_empty() {
             return Ok(vec![]);
         }
@@ -922,7 +1007,6 @@ impl Client {
         queries.dedup_by(|a, b| a.0 == b.0);
 
         let c_low = title_parts.core.to_lowercase();
-        let a_low = clean_artist.to_lowercase();
         let alt_low = title_parts.alt.as_ref().map(|s| s.to_lowercase());
 
         for (query, has_artist) in queries {
@@ -951,19 +1035,15 @@ impl Client {
                 let clean_name = clean_noise(&strip_brackets(name)).to_lowercase();
                 let dur = item["Duration"].as_i64().unwrap_or(0) as f32;
                 let singer = item["SingerName"].as_str().unwrap_or("");
-                let artist_match = if a_low.is_empty() {
-                    true
-                } else {
-                    artist_matches(singer, &clean_artist)
-                };
+                let artist_match = any_artist_matches(singer, &artists);
 
                 // Reject candidate if searched without artist and singer does not match
-                if !has_artist && !a_low.is_empty() && !artist_match {
+                if !has_artist && !artists.is_empty() && !artist_match {
                     continue;
                 }
 
                 if target_s > 10.0 && dur > 10.0 {
-                    let max_diff = if artist_match { 8.0 } else { 4.0 };
+                    let max_diff = self.match_tolerance().max_diff(artist_match);
                     if (dur - target_s).abs() > max_diff {
                         continue;
                     }
@@ -2567,5 +2647,31 @@ Two");
         assert_eq!(Provider::PortatoSynced.sync(), SyncKind::Line);
         assert!(Provider::ALL.contains(&Provider::PortatoRich));
         assert!(Provider::ALL.contains(&Provider::PortatoSynced));
+    }
+
+    #[test]
+    fn match_tolerance_roundtrip_and_limits() {
+        assert_eq!(MatchTolerance::default(), MatchTolerance::Balanced);
+        for mode in MatchTolerance::ALL {
+            assert_eq!(MatchTolerance::from_key(mode.key()), Some(mode));
+            assert_eq!(MatchTolerance::from_u8(mode.to_u8()), mode);
+        }
+        assert_eq!(MatchTolerance::from_key("unknown"), None);
+        assert_eq!(MatchTolerance::Strict.max_diff(true), 8.0);
+        assert_eq!(MatchTolerance::Strict.max_diff(false), 4.0);
+        assert_eq!(MatchTolerance::Balanced.max_diff(true), 12.0);
+        assert_eq!(MatchTolerance::Balanced.max_diff(false), 6.0);
+        assert_eq!(MatchTolerance::Loose.max_diff(true), 20.0);
+        assert_eq!(MatchTolerance::Loose.max_diff(false), 10.0);
+    }
+
+    #[test]
+    fn multi_artist_matching_checks_secondary_artists() {
+        let targets = artist_list("Punishing Gray Raven, DALCEXY");
+        assert_eq!(targets, vec!["Punishing Gray Raven", "DALCEXY"]);
+        assert!(any_artist_matches("DALCEXY", &targets));
+        assert!(any_artist_matches("Punishing Gray Raven", &targets));
+        assert!(!any_artist_matches("吴加疆", &targets));
+        assert!(any_artist_matches("Anyone", &artist_list("")));
     }
 }

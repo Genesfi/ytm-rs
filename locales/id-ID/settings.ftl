@@ -201,6 +201,11 @@ settings-earlier = Lebih cepat
 
 settings-lyrics-sources = Sumber lirik
 settings-lyrics-sources-note = Dicoba sesuai urutan ini. Matikan salah satu buat melewatinya; bilah alat di bawah lirik bisa dipakai buat milih sumber lain untuk satu lagu.
+settings-lyrics-match = Pencocokan lirik
+settings-lyrics-match-desc = Seberapa ketat selisih durasi lagu saat mencari lirik di NetEase, LRCLib, QQ Music, dan KuGou. Mode lebih longgar lebih mudah menemukan lirik untuk OST/cover, dengan sedikit risiko lirik kurang tepat.
+settings-lyrics-match-strict = Ketat (8d / 4d)
+settings-lyrics-match-balanced = Seimbang (12d / 6d)
+settings-lyrics-match-loose = Longgar (20d / 10d)
 settings-lower = Turun
 settings-higher = Naik
 

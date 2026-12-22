@@ -2524,6 +2524,36 @@ fn settings_lyrics(app: &mut App, ui: &mut Ui) {
         }
     });
     settings_section(ui, tr!("settings-lyrics-sources"), None, None, |ui| {
+        use crate::lyrics::MatchTolerance;
+        let match_name = |m: MatchTolerance| match m {
+            MatchTolerance::Strict => tr!("settings-lyrics-match-strict"),
+            MatchTolerance::Balanced => tr!("settings-lyrics-match-balanced"),
+            MatchTolerance::Loose => tr!("settings-lyrics-match-loose"),
+        };
+        setting_row(ui, tr!("settings-lyrics-match"), Some(tr!("settings-lyrics-match-desc")), |ui| {
+            let now = app.lyric_prefs.match_tolerance;
+            let btn = dropdown_button(ui, match_name(now), 180.0, tr!("settings-lyrics-match"));
+            widgets::menu_popup(&btn).show(|ui| {
+                widgets::menu_body(ui, 180.0);
+                for m in MatchTolerance::ALL {
+                    if option_row(ui, match_name(m), m == now).clicked() {
+                        if m != now {
+                            app.lyric_prefs.match_tolerance = m;
+                            app.backend.set_lyric_match_tolerance(m);
+                            app.lyrics = None;
+                            app.lyrics_extras = None;
+                            app.extras_asked = None;
+                            app.lyric_view.reset();
+                            if let Some(track) = app.playing_track().cloned().or_else(|| app.current().cloned()) {
+                                app.backend.request(crate::backend::Req::Lyrics(track));
+                            }
+                        }
+                        ui.close();
+                    }
+                }
+            });
+        });
+        divider(ui);
         // Source order: the first enabled source with lyrics for a song is shown; the
         // lyrics toolbar can pick another for that song.
         let names = app.lyric_prefs.order.iter().map(|(p, _)| p.name()).collect::<Vec<_>>().join(" ");

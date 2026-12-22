@@ -2925,6 +2925,10 @@ impl Backend {
         self.hq.store(on, Ordering::Relaxed);
     }
 
+    pub fn set_lyric_match_tolerance(&self, mode: lyrics::MatchTolerance) {
+        self.lyrics.set_match_tolerance(mode);
+    }
+
     pub fn set_backup_stream(&self, on: bool) {
         let mut prefetched = self.prefetched.lock().unwrap();
         if self.backup_stream.swap(on, Ordering::Relaxed) != on {

@@ -979,6 +979,10 @@ impl App {
         backend.set_hide_explicit(hide_explicit, restricted_mode);
         let locale = crate::locale::Locale::from_codes(get("content_language").as_deref(), get("content_country").as_deref());
         backend.set_locale(locale);
+        // Downloaded files' lyrics follow the same source order and picks.
+        let lyric_prefs = lyric_prefs::Prefs::load(&get);
+        lyric_prefs.share();
+        backend.set_lyric_match_tolerance(lyric_prefs.match_tolerance);
         let show_podcasts = get("podcasts").is_some_and(|v| v == "1");
         let show_comments = get("comments").is_some_and(|v| v == "1");
         crate::ytm::set_podcasts(show_podcasts);
@@ -1284,12 +1288,7 @@ impl App {
             quick_lyric_scroll: get("quick_lyric_scroll").is_some_and(|v| v == "1"),
             lyrics_full_rate: get("lyrics_full_rate").is_some_and(|v| v == "1"),
             full_rate_frame: false,
-            lyric_prefs: {
-                // Downloaded files' lyrics follow the same source order and picks.
-                let p = lyric_prefs::Prefs::load(&get);
-                p.share();
-                p
-            },
+            lyric_prefs,
             lyric_view: Default::default(),
             lyric_clock: Default::default(),
             record_angle: 0.0,

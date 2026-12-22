@@ -206,6 +206,11 @@ settings-earlier = Earlier
 
 settings-lyrics-sources = Lyrics sources
 settings-lyrics-sources-note = Tried in this order. Switch one off to skip it; the toolbar under the lyrics picks a different one for a single song.
+settings-lyrics-match = Lyrics matching
+settings-lyrics-match-desc = How closely a song's duration must match when searching NetEase, LRCLib, QQ Music and KuGou. Looser matching finds more lyrics for covers and OSTs, with a slightly higher chance of a wrong match.
+settings-lyrics-match-strict = Strict (8s / 4s)
+settings-lyrics-match-balanced = Balanced (12s / 6s)
+settings-lyrics-match-loose = Loose (20s / 10s)
 settings-lower = Lower
 settings-higher = Higher
 
