@@ -439,7 +439,20 @@ impl Session {
     /// The web player's answer for `video_id`, if it's playable. `sts`: the player
     /// script's signature timestamp, see [`player_body`].
     async fn player(&self, http: &reqwest::Client, video_id: &str, sts: u32) -> anyhow::Result<Value> {
-        let resp = self.post(http, "https://music.youtube.com", "player", ("67", VERSION, UA), player_body(video_id, sts)).await?;
+        self.player_with_pot(http, video_id, sts, None).await
+    }
+
+    async fn player_with_pot(&self, http: &reqwest::Client, video_id: &str, sts: u32, po_token: Option<&PoToken<'_>>) -> anyhow::Result<Value> {
+        let mut body = player_body(video_id, sts);
+        if let Some(pt) = po_token {
+            if !pt.visitor_data.is_empty() {
+                body["context"]["client"]["visitorData"] = serde_json::json!(pt.visitor_data);
+            }
+            if !pt.player.is_empty() {
+                body["serviceIntegrityDimensions"] = serde_json::json!({ "poToken": pt.player });
+            }
+        }
+        let resp = self.post(http, "https://music.youtube.com", "player", ("67", VERSION, UA), body).await?;
         let status = &resp["playabilityStatus"];
         if status["status"] != "OK" {
             return Err(crate::innertube::Refused {
@@ -464,26 +477,44 @@ impl Session {
     }
 
     /// The stream `pick_format` takes for `want`.
+    #[allow(dead_code)]
     pub async fn audio_stream(&self, http: &reqwest::Client, solver: &Solver, video_id: &str, want: Want) -> anyhow::Result<Audio> {
+        self.audio_stream_with_pot(http, solver, video_id, want, None).await
+    }
+
+    /// Like [`Self::audio_stream`], optionally attaching a BotGuard PO Token for non-Premium fallback.
+    pub async fn audio_stream_with_pot(&self, http: &reqwest::Client, solver: &Solver, video_id: &str, want: Want, po_token: Option<&PoToken<'_>>) -> anyhow::Result<Audio> {
         let player = solver.player(http, Script::Web).await?;
-        let resp = self.player(http, video_id, player.sts).await?;
+        let resp = self.player_with_pot(http, video_id, player.sts, po_token).await?;
         if let Some(feed) = feed_of(&resp)? {
             return Ok(Audio::Feed(feed));
         }
         let formats = resp["streamingData"]["adaptiveFormats"].as_array().map(Vec::as_slice).unwrap_or_default();
         let f = pick_format(formats, want).ok_or_else(|| anyhow::anyhow!("no audio stream in web player response"))?;
         log::info!("web music: {video_id} itag {} ({} kbps)", f["itag"], f["bitrate"].as_u64().unwrap_or(0) / 1000);
-        Ok(Audio::YouTube(solved(solver, &player, &resp, f).await?))
+        Ok(Audio::YouTube(solved_with_pot(solver, &player, &resp, f, po_token).await?))
+    }
+
+    /// Resolves an H.264 fragmented-MP4 video stream from the signed-in web player with optional PO Token.
+    pub async fn video_stream_with_pot(&self, http: &reqwest::Client, solver: &Solver, video_id: &str, max_height: u64, po_token: Option<&PoToken<'_>>) -> anyhow::Result<crate::innertube::VideoStream> {
+        let player = solver.player(http, Script::Web).await?;
+        let resp = self.player_with_pot(http, video_id, player.sts, po_token).await?;
+        let formats = resp["streamingData"]["adaptiveFormats"].as_array().map(Vec::as_slice).unwrap_or_default();
+        let f = crate::innertube::pick_video_format(formats, max_height).ok_or_else(|| anyhow::anyhow!("no H.264 video in web player response"))?;
+        log::info!("web music video: {video_id} itag {} ({}p)", f["itag"], f["height"].as_u64().unwrap_or(0));
+        let url = resolve_format_url(solver, &player, f, po_token).await?;
+        crate::innertube::video_from_format(f, url, UA.to_owned()).ok_or_else(|| anyhow::anyhow!("incomplete H.264 video format in web player response"))
     }
 }
 
-/// The stream of `resp`'s format `f`, the challenges on its URL solved with `player`, the
-/// one `resp` was asked for with.
-pub async fn solved(solver: &Solver, player: &Player, resp: &Value, f: &Value) -> anyhow::Result<Stream> {
-    let size = f["contentLength"].as_str().and_then(|s| s.parse().ok()).ok_or_else(|| anyhow::anyhow!("unknown stream size"))?;
-    let duration_ms = f["approxDurationMs"].as_str().and_then(|d| d.parse().ok()).unwrap_or(0);
-    let loudness_db = crate::innertube::loudness(resp, f);
+/// Optional BotGuard PO Token bundle for non-Premium web player fallback.
+pub struct PoToken<'a> {
+    pub visitor_data: &'a str,
+    pub player: &'a str,
+    pub stream: &'a str,
+}
 
+async fn resolve_format_url(solver: &Solver, player: &Player, f: &Value, po_token: Option<&PoToken<'_>>) -> anyhow::Result<String> {
     // Either a plain URL, or `signatureCipher` = s=<challenge>&sp=<param>&url=<url>.
     let (raw, cipher) = match f["url"].as_str() {
         Some(u) => (u.to_owned(), None),
@@ -506,9 +537,29 @@ pub async fn solved(solver: &Solver, player: &Player, resp: &Value, f: &Value) -
     if let (Some(sig), Some((_, sp))) = (sig_out, cipher) {
         pairs.push((sp, sig));
     }
+    if let Some(pt) = po_token
+        && !pt.stream.is_empty()
+    {
+        pairs.retain(|(k, _)| k != "pot");
+        pairs.push(("pot".into(), pt.stream.to_owned()));
+    }
     url.query_pairs_mut().clear().extend_pairs(pairs);
+    Ok(url.into())
+}
+
+/// The stream of `resp`'s format `f`, the challenges on its URL solved with `player`, the
+/// one `resp` was asked for with.
+pub async fn solved(solver: &Solver, player: &Player, resp: &Value, f: &Value) -> anyhow::Result<Stream> {
+    solved_with_pot(solver, player, resp, f, None).await
+}
+
+async fn solved_with_pot(solver: &Solver, player: &Player, resp: &Value, f: &Value, po_token: Option<&PoToken<'_>>) -> anyhow::Result<Stream> {
+    let size = f["contentLength"].as_str().and_then(|s| s.parse().ok()).ok_or_else(|| anyhow::anyhow!("unknown stream size"))?;
+    let duration_ms = f["approxDurationMs"].as_str().and_then(|d| d.parse().ok()).unwrap_or(0);
+    let loudness_db = crate::innertube::loudness(resp, f);
+    let url = resolve_format_url(solver, player, f, po_token).await?;
     let (itag, bitrate) = (f["itag"].as_u64().unwrap_or(0) as u32, crate::innertube::bitrate(f));
-    Ok(Stream { url: url.into(), size, duration_ms, loudness_db, opus: is_opus(f), itag, bitrate })
+    Ok(Stream { url, size, duration_ms, loudness_db, opus: is_opus(f), itag, bitrate })
 }
 
 pub enum Audio {

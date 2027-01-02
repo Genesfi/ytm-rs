@@ -216,6 +216,8 @@ pub struct AudioStatus {
     log_volume: AtomicBool,
     /// Smoothed output loudness 0..1 (f32 bits), for audio-reactive visuals.
     level: AtomicU32,
+    /// Bass-kick beat impulse 0..1 (f32 bits), for vinyl & ambient beat visuals.
+    beat: AtomicU32,
     /// The visualizer's bars (see `spectrum`), measured only while it's on.
     spectrum: spectrum::Bars,
     spectrum_on: AtomicBool,
@@ -520,6 +522,14 @@ impl AudioStatus {
         f32::from_bits(self.level.load(Ordering::Relaxed))
     }
 
+    /// Bass-kick beat impulse 0..1; 0 while paused.
+    pub fn beat(&self) -> f32 {
+        if !self.playing.load(Ordering::Relaxed) {
+            return 0.0;
+        }
+        f32::from_bits(self.beat.load(Ordering::Relaxed))
+    }
+
     /// The visualizer's bars, 0..1 each, low to high.
     pub fn spectrum(&self) -> [f32; spectrum::BARS] {
         std::array::from_fn(|i| f32::from_bits(self.spectrum[i].load(Ordering::Relaxed)))
@@ -728,6 +738,15 @@ struct Meter<S> {
     acc: f32,
     n: u32,
     smooth: f32,
+    lp_alpha: f32,
+    lp1: f32,
+    lp2: f32,
+    bass_acc: f32,
+    bass_avg: f32,
+    bass_recent: [f32; 6],
+    beat: f32,
+    beat_cooldown: f32,
+    win_dt: f32,
     /// Set up the first time the visualizer is on for this song.
     spectrum: Option<spectrum::Spectrum>,
     tail: Option<SeekTail>,
@@ -743,10 +762,16 @@ impl<S: rodio::Source> Meter<S> {
         let bass = vec![0.0; inner.channels().get() as usize];
         const BASS_CUTOFF_HZ: f32 = 160.0;
         let bass_alpha = 1.0 - (-std::f32::consts::TAU * BASS_CUTOFF_HZ / inner.sample_rate().get() as f32).exp();
+        let rate_total = (inner.sample_rate().get() as f32 * inner.channels().get() as f32).max(1.0);
+        let lp_alpha = (1.0 - (-std::f32::consts::TAU * 180.0 / rate_total).exp()).clamp(0.001, 0.5);
+        let win_dt = 2048.0 / rate_total;
         let mut m = Self {
             inner, status, norm: Arc::new(AtomicU32::new(1f32.to_bits())), cur_norm: 1.0, norm_alpha: 1.0,
             fade_out, seen_out: 0, ramp: None, bass, bass_alpha, gate: None, aborted: false,
-            pause, pause_step: 0.0, instant_step: 0.0, seen_silenced, acc: 0.0, n: 0, smooth: 0.0, spectrum: None, tail: None, phase: 0,
+            pause, pause_step: 0.0, instant_step: 0.0, seen_silenced, acc: 0.0, n: 0, smooth: 0.0,
+            lp_alpha, lp1: 0.0, lp2: 0.0, bass_acc: 0.0, bass_avg: 0.0, bass_recent: [0.0; 6],
+            beat: 0.0, beat_cooldown: 0.0, win_dt,
+            spectrum: None, tail: None, phase: 0,
         };
         m.pause_step = 1.0 / m.samples(PAUSE_FADE_MS) as f32;
         m.instant_step = 1.0 / m.samples(INSTANT_FADE_MS) as f32;
@@ -880,17 +905,40 @@ impl<S: rodio::Source> Iterator for Meter<S> {
             self.spectrum.get_or_insert_with(|| spectrum::Spectrum::new(inner.sample_rate().get(), inner.channels().get())).push(s, &self.status.spectrum);
         }
         self.acc += s * s;
+        // 2-pole low-pass at ~180 Hz isolates kick drums & sub-bass for the beat detector.
+        self.lp1 += self.lp_alpha * (s - self.lp1);
+        self.lp2 += self.lp_alpha * (self.lp1 - self.lp2);
+        self.bass_acc += self.lp2 * self.lp2;
         self.n += 1;
         if self.n == 2048 {
             let rms = (self.acc / 2048.0).sqrt();
             // Fast attack, slow release, like a VU meter.
             let k = if rms > self.smooth { 0.6 } else { 0.08 };
             self.smooth += (rms - self.smooth) * k;
+            let dt = self.win_dt;
+            let bass = self.bass_acc / 2048.0;
+            self.beat *= (-dt / 0.11).exp();
+            self.beat_cooldown = (self.beat_cooldown - dt).max(0.0);
+            if bass > 5e-5 && self.pause > 0.5 {
+                let ratio = bass / self.bass_avg.max(1e-6);
+                let recent_min = self.bass_recent.iter().copied().fold(f32::INFINITY, f32::min);
+                let rise = bass / recent_min.max(1e-7);
+                if ratio > 1.50 && rise > 1.45 && self.beat_cooldown <= 0.0 {
+                    let strength = ((ratio - 1.50) / 3.0).clamp(0.0, 1.0);
+                    self.beat = self.beat.max(0.55 + 0.45 * strength);
+                    self.beat_cooldown = 0.18;
+                }
+            }
+            self.bass_avg += (bass - self.bass_avg) * (1.0 - (-dt / 1.0).exp());
+            self.bass_recent.rotate_left(1);
+            self.bass_recent[5] = bass;
             // A song fading out is no longer the one the visuals follow.
             if self.seen_out == 0 {
                 self.status.level.store(self.smooth.min(1.0).to_bits(), Ordering::Relaxed);
+                self.status.beat.store(self.beat.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
             }
             self.acc = 0.0;
+            self.bass_acc = 0.0;
             self.n = 0;
         }
         self.phase = (self.phase + 1) % self.inner.channels().get() as usize;

@@ -157,6 +157,16 @@ settings-ratings-safe-likes = Safe liked songs
 settings-ratings-safe-likes-desc = Hold the like button to remove a like.
 settings-ratings-hold-to-remove = Hold to remove like
 
+## Blocked content & AI
+
+settings-blocked-content = Blocked content & AI
+settings-block-soul-over-ai = Block known AI artists (Soul Over AI)
+settings-block-soul-over-ai-desc = Automatically skips and blocks ~1,370+ known AI-generated artists from the Soul Over AI community database
+settings-block-auto-dislike = Auto-dislike blocked content
+settings-block-auto-dislike-desc = Sends a dislike to YouTube Music when skipping blocked artists so YouTube stops recommending them
+settings-blocked-artists-header = Blocked artists ({ $manual } custom, { $ai } AI database)
+settings-no-blocked-artists = No artists manually blocked yet. Block an artist from the song context menu to add them here.
+
 ## Sound
 
 settings-sound = Sound
@@ -368,6 +378,11 @@ settings-netease-source-desc = Finds the song on NetEase Cloud Music by its titl
 settings-lyrics-sources = Lyrics sources
 settings-lyrics-sources-note = Tried in this order. Switch one off to skip it; the ⋯ menu in Now playing picks a different one for a single song.
 settings-lyrics-sources-no-key = Better Lyrics, BiniLyrics, QQ Music (Portato) and KuGou (Legato) only work in official Aeri releases. The other sources work here too.
+settings-lyrics-match = Lyrics matching
+settings-lyrics-match-desc = How closely a song's duration must match when searching NetEase, LRCLib, QQ Music and KuGou. Looser matching finds more lyrics for covers and OSTs, with a slightly higher chance of a wrong match.
+settings-lyrics-match-strict = Strict (8s / 4s)
+settings-lyrics-match-balanced = Balanced (12s / 6s)
+settings-lyrics-match-loose = Loose (20s / 10s)
 settings-lower = Lower
 settings-higher = Higher
 
@@ -379,6 +394,10 @@ settings-mode = Mode
 settings-accent-desc-file = Follows the colors in theme.conf: the accent, the text and, if you like, the background. Save the file and the app follows in a couple of seconds. wallust or pywal can write it too.
 settings-accent-desc-windows = The theme's color, your Windows accent color, a color file, or one you pick.
 settings-accent-desc = The theme's color, a color file, or one you pick.
+settings-accent-album = Album art
+settings-accent-desc-album = Dynamically extracts a vivid color from the playing album cover (FocusGrow algorithm) and glides smoothly between tracks.
+settings-accent-album-comp = Complementary album hue
+settings-accent-album-comp-desc = Shift the extracted album color 180° for higher contrast against the artwork.
 settings-accent-colour = Accent color
 settings-edit-file = Edit file
 settings-custom-accent-colour = Custom accent color
@@ -445,6 +464,18 @@ settings-visualizer = Visualizer
 settings-visualizer-desc = Bars along the bottom of Now playing move with the music, in the accent color.
 settings-dim-bright-covers = Dim bright covers
 settings-dim-bright-covers-desc = Darkens the background when the album art is bright, so the lyrics and titles over it stay easy to read. Dark covers are left as they are.
+settings-ambient-beat = Ambient beat
+settings-ambient-beat-desc = Breathing accent glow behind Now playing that pulses to the bass beat.
+settings-vinyl-disc = Vinyl disc
+settings-vinyl-disc-desc = Renders artwork as a thin-rimmed vinyl record with a metallic center spindle across every theme, plus a floating mini disc while browsing.
+settings-vinyl-rotate = Rotate vinyl
+settings-vinyl-rotate-desc = Spins the vinyl disc smoothly while music is playing.
+settings-vinyl-beat = Vinyl beat
+settings-vinyl-beat-desc = Pulses the vinyl disc and its rim glow in time with the bass beat.
+settings-vinyl-video = Video on vinyl
+settings-vinyl-video-desc = Wraps music videos inside the spinning vinyl disc with lyrics alongside.
+settings-vinyl-speed = Vinyl spin speed
+settings-vinyl-speed-desc = Seconds per full revolution (1.8 s = 33⅓ RPM, up to 45 s for a slow relaxing drift).
 settings-font = Font
 settings-font-desc = For the whole app and the lyrics. Any font installed on this PC works, e.g. one made for your language.
 settings-themes = Themes

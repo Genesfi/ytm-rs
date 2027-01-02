@@ -474,13 +474,25 @@ fn run(dir: &Path, status: &AudioStatus, rx: &Receiver<Msg>, notes: &Sender<Note
             return;
         }
     };
+    let imported = match import_legacy_jsonl(&mut db, dir) {
+        Ok(n) => {
+            if n > 0 {
+                log::info!("history: imported {n} legacy plays from listens.jsonl");
+            }
+            n
+        }
+        Err(e) => {
+            log::warn!("history: couldn't import legacy listens.jsonl: {e:#}");
+            0
+        }
+    };
     // Plays still going on when the app last stopped were closed as crashed by open: they
     // count now, so readers of the history hear of it.
     let changed = || {
         changes.fetch_add(1, Ordering::Release);
         wake();
     };
-    if db.total_changes() > 0 {
+    if db.total_changes() > 0 || imported > 0 {
         changed();
     }
     backup_if_due(&db, dir);
@@ -851,6 +863,173 @@ fn merge(db: &mut Connection, plays: &[Play]) -> anyhow::Result<usize> {
     }
     tx.commit()?;
     Ok(came)
+}
+
+const LEGACY_IMPORT_STATE: &str = "legacy_history_imported.json";
+
+/// Candidate locations of the fork's legacy `listens.jsonl` history file.
+fn legacy_listens_paths(dir: &Path) -> Vec<PathBuf> {
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut paths = vec![dir.join("listens.jsonl")];
+    #[cfg(windows)]
+    if std::env::var_os("YTM_DATA_DIR").is_none()
+        && let Some(appdata) = std::env::var_os("APPDATA")
+    {
+        let shared = PathBuf::from(appdata).join("NabyTune").join("listens.jsonl");
+        if shared != paths[0] {
+            paths.push(shared);
+        }
+    }
+    paths
+}
+
+/// Convert one JSON object from the fork's `listens.jsonl` format into an Aeri [`Play`].
+fn legacy_play_from_json(v: &Value, utc_offset_min: i64) -> Option<Play> {
+    const MOST: usize = 200;
+    const WEEK: u64 = 7 * 24 * 3600 * 1000;
+    let raw_id = v.get("id")?.as_str()?.trim();
+    if raw_id.is_empty() || raw_id.len() > MOST {
+        return None;
+    }
+    let at_sec = v.get("at")?.as_u64()?;
+    let sec = v.get("sec").and_then(Value::as_u64).unwrap_or(0);
+    let len = v.get("len").and_then(Value::as_u64).unwrap_or(0);
+    let started_ms = at_sec.saturating_mul(1000);
+    let heard_ms = sec.saturating_mul(1000).min(WEEK);
+    let length_ms = (len > 0).then(|| len.saturating_mul(1000).min(WEEK));
+
+    let artist_ids: Vec<(Option<String>, String)> = v
+        .get("artist_ids")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    let pair = item.as_array()?;
+                    let name = pair.first()?.as_str()?.trim();
+                    let bid = pair.get(1)?.as_str()?.trim();
+                    if name.is_empty() {
+                        return None;
+                    }
+                    let id = (!bid.is_empty()).then(|| crate::sources::shown(bid, MOST));
+                    Some((id, crate::sources::shown(name, MOST)))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let artists = if !artist_ids.is_empty() {
+        artist_ids
+    } else {
+        let name = v.get("artist").and_then(Value::as_str).unwrap_or_default().trim();
+        if name.is_empty() { Vec::new() } else { vec![(None, crate::sources::shown(name, MOST))] }
+    };
+    let album = v
+        .get("album")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|name| (None, crate::sources::shown(name, MOST)));
+    let art = v
+        .get("thumb")
+        .and_then(Value::as_str)
+        .filter(|url| crate::jam::youtube_image(url))
+        .map(str::to_owned);
+    let ended = if len > 0 && sec >= len.saturating_mul(9) / 10 {
+        End::Done.word()
+    } else if sec >= 30 {
+        End::Stopped.word()
+    } else {
+        End::Changed.word()
+    };
+
+    Some(Play {
+        song: Song {
+            id: raw_id.to_owned(),
+            listed: None,
+            title: crate::sources::shown(v.get("title").and_then(Value::as_str).unwrap_or_default(), MOST),
+            artists,
+            album,
+            length_ms,
+            art,
+        },
+        started_ms,
+        utc_offset_min: utc_offset_min.clamp(-18 * 60, 18 * 60),
+        heard_ms,
+        ended: ended.to_owned(),
+        ended_ms: Some(started_ms.saturating_add(heard_ms)),
+        context: None,
+        account: None,
+    })
+}
+
+/// Read-only, idempotent import from legacy `listens.jsonl` files into Aeri's `history.db`.
+/// Tracks byte offsets per file in `legacy_history_imported.json` so unchanged files are
+/// skipped on subsequent launches, appended NabyTune listens are picked up incrementally,
+/// and clearing Aeri's history won't resurrect already-imported rows.
+fn import_legacy_jsonl(db: &mut Connection, dir: &Path) -> anyhow::Result<usize> {
+    import_legacy_jsonl_paths(db, dir, &legacy_listens_paths(dir))
+}
+
+fn import_legacy_jsonl_paths(db: &mut Connection, dir: &Path, paths: &[PathBuf]) -> anyhow::Result<usize> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let state_path = dir.join(LEGACY_IMPORT_STATE);
+    let mut state: HashMap<String, u64> = std::fs::read_to_string(&state_path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    let mut state_dirty = false;
+    let mut imported_total = 0usize;
+    let offset_min = crate::ytmapi::utc_offset_minutes();
+
+    for path in paths {
+        let Ok(meta) = std::fs::metadata(path) else { continue };
+        let file_len = meta.len();
+        let key = path.to_string_lossy().into_owned();
+        let prev_offset = state.get(&key).copied().unwrap_or(0);
+        if file_len == prev_offset {
+            continue;
+        }
+        if file_len < prev_offset {
+            state.insert(key, file_len);
+            state_dirty = true;
+            continue;
+        }
+
+        let mut file = std::fs::File::open(path)?;
+        file.seek(SeekFrom::Start(prev_offset))?;
+        let mut buf = Vec::new();
+        file.read_to_end(&mut buf)?;
+        // Only consume complete newline-terminated lines so a concurrent mid-write isn't skipped.
+        let complete_len = match buf.iter().rposition(|&b| b == b'\n') {
+            Some(pos) => pos + 1,
+            None => continue,
+        };
+        let text = String::from_utf8_lossy(&buf[..complete_len]);
+        let plays: Vec<Play> = text
+            .lines()
+            .map(str::trim)
+            .filter(|l| l.starts_with('{'))
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .filter_map(|v| legacy_play_from_json(&v, offset_min.into()))
+            .collect();
+        if !plays.is_empty() {
+            imported_total += merge(db, &plays)?;
+        }
+        state.insert(key, prev_offset + complete_len as u64);
+        state_dirty = true;
+    }
+
+    if state_dirty {
+        if let Some(parent) = state_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let tmp = dir.join(format!("{LEGACY_IMPORT_STATE}.new"));
+        let json = serde_json::to_string_pretty(&state)?;
+        std::fs::write(&tmp, json)?;
+        let _ = std::fs::rename(&tmp, &state_path);
+    }
+
+    Ok(imported_total)
 }
 
 /// The songs with these ids that the history knows. None of them if there's no history.
@@ -1585,6 +1764,45 @@ mod tests {
         std::fs::write(dir.join(FILE), b"not a database, not at all, garbage garbage garbage garbage").unwrap();
         let db = open(&dir).unwrap();
         assert_eq!(plays(&db).len(), 1);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_listens_jsonl_imports_idempotently_and_incrementally() {
+        use std::io::Write;
+        let dir = temp_dir();
+        let jsonl = dir.join("listens.jsonl");
+        let first = concat!(
+            r#"{"id":"dQw4w9WgXcQ","title":"Song One","artist":"Artist A","album":"Album A","thumb":"https://lh3.googleusercontent.com/abc","at":1700000000,"sec":195,"len":200,"artist_ids":[["Artist A","UC1234567890"]]}"#, "\n",
+            r#"{"id":"abcDEF12345","title":"Song Two","artist":"Artist B","album":"","at":1700000300,"sec":12,"len":180}"#, "\n",
+            "not valid json\n",
+            r#"{"id":"partialLine","title":"Cut"#,
+        );
+        std::fs::write(&jsonl, first).unwrap();
+
+        let mut db = open(&dir).unwrap();
+        assert_eq!(import_legacy_jsonl_paths(&mut db, &dir, std::slice::from_ref(&jsonl)).unwrap(), 2);
+        let got = plays(&db);
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0], ("dQw4w9WgXcQ".into(), 195 * 1000, "done".into()));
+        assert_eq!(got[1], ("abcDEF12345".into(), 12 * 1000, "changed".into()));
+
+        // Re-running imports nothing and doesn't modify the legacy file.
+        assert_eq!(import_legacy_jsonl_paths(&mut db, &dir, std::slice::from_ref(&jsonl)).unwrap(), 0);
+        assert_eq!(std::fs::read_to_string(&jsonl).unwrap(), first);
+
+        // Clearing Aeri history won't resurrect already-imported lines.
+        clear(&db, &dir).unwrap();
+        assert_eq!(plays(&db).len(), 0);
+        assert_eq!(import_legacy_jsonl_paths(&mut db, &dir, std::slice::from_ref(&jsonl)).unwrap(), 0);
+
+        // Finishing the previously partial line and appending another imports only the new complete line.
+        let mut f = std::fs::OpenOptions::new().append(true).open(&jsonl).unwrap();
+        writeln!(f, r#"","artist":"Artist C","at":1700000600,"sec":60,"len":180}}"#).unwrap();
+        assert_eq!(import_legacy_jsonl_paths(&mut db, &dir, std::slice::from_ref(&jsonl)).unwrap(), 1);
+        assert_eq!(plays(&db), vec![("partialLine".into(), 60 * 1000, "stopped".into())]);
+
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }

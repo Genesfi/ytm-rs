@@ -1,6 +1,11 @@
 ### Status messages and notifications.
 
 status-link-copied = Tautan berhasil disalin
+status-artist-blocked = Artis diblokir: { $name }
+status-artist-unblocked = Blokir artis dibuka: { $name }
+status-song-blocked = Lagu diblokir: { $title }
+status-song-unblocked = Blokir lagu dibuka: { $title }
+status-blocked-skipped = Melewati yang diblokir: { $name }
 status-starting-playback = Mulai memutar…
 status-playing-next = Diputar berikutnya
 status-added-queue = Ditambahkan ke antrean

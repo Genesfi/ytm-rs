@@ -4070,6 +4070,48 @@ fn settings_content(app: &mut App, ui: &mut Ui) {
             });
         });
     });
+    settings_section(ui, tr!("settings-blocked-content"), None, None, |ui| {
+        if filter_show(ui, &format!("{} {}", tr!("settings-block-soul-over-ai"), tr!("settings-block-soul-over-ai-desc"))) {
+            setting_row(ui, tr!("settings-block-soul-over-ai"), Some(tr!("settings-block-soul-over-ai-desc")), |ui| {
+                toggle(ui, &mut app.blocklist.soul_over_ai, tr!("settings-block-soul-over-ai"));
+            });
+            divider(ui);
+        }
+        if filter_show(ui, &format!("{} {}", tr!("settings-block-auto-dislike"), tr!("settings-block-auto-dislike-desc"))) {
+            setting_row(ui, tr!("settings-block-auto-dislike"), Some(tr!("settings-block-auto-dislike-desc")), |ui| {
+                toggle(ui, &mut app.blocklist.auto_dislike, tr!("settings-block-auto-dislike"));
+            });
+            divider(ui);
+        }
+        let manual = app.blocklist.artists.len();
+        let ai = app.blocklist.soul_artist_count();
+        let header = tr!("settings-blocked-artists-header", manual = manual, ai = ai);
+        if filter_show(ui, &format!("{header} {}", tr!("settings-no-blocked-artists"))) {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(header).font(theme::semibold(13.0)).color(theme::text()));
+                if manual > 0 && widgets::pill(ui, tr!("settings-clear"), Some(crate::theme::icon::TRASH_2), false).clicked() {
+                    app.blocklist.clear_artists();
+                }
+            });
+            if manual == 0 {
+                widgets::note(ui, tr!("settings-no-blocked-artists"), theme::regular(12.5), theme::text_dim());
+            } else {
+                let mut remove = None;
+                egui::ScrollArea::vertical().id_salt("blocked_artists_list").max_height(85.0).show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        for name in &app.blocklist.artists {
+                            if widgets::pill(ui, name, Some(crate::theme::icon::X), false).clicked() {
+                                remove = Some(name.clone());
+                            }
+                        }
+                    });
+                });
+                if let Some(name) = remove {
+                    app.blocklist.unblock_artist(&name);
+                }
+            }
+        }
+    });
 }
 
 /// Settings › Sound.
@@ -4618,6 +4660,38 @@ fn settings_lyrics(app: &mut App, ui: &mut Ui) {
         }
     });
     settings_section(ui, tr!("settings-lyrics-sources"), None, None, |ui| {
+        use crate::lyrics::MatchTolerance;
+        let match_name = |m: MatchTolerance| match m {
+            MatchTolerance::Strict => tr!("settings-lyrics-match-strict"),
+            MatchTolerance::Balanced => tr!("settings-lyrics-match-balanced"),
+            MatchTolerance::Loose => tr!("settings-lyrics-match-loose"),
+        };
+        if filter_show(ui, &format!("{} {} NetEase LRCLib QQ KuGou", tr!("settings-lyrics-match"), tr!("settings-lyrics-match-desc"))) {
+            setting_row(ui, tr!("settings-lyrics-match"), Some(tr!("settings-lyrics-match-desc")), |ui| {
+                let now = app.lyric_prefs.match_tolerance;
+                let btn = dropdown_button(ui, match_name(now), 180.0, tr!("settings-lyrics-match"));
+                widgets::menu_popup(&btn).show(|ui| {
+                    widgets::menu_body(ui, 180.0);
+                    for m in MatchTolerance::ALL {
+                        if option_row(ui, match_name(m), m == now).clicked() {
+                            if m != now {
+                                app.lyric_prefs.match_tolerance = m;
+                                app.backend.set_lyric_match_tolerance(m);
+                                app.lyrics = None;
+                                app.lyrics_extras = None;
+                                app.extras_asked = None;
+                                app.lyric_view.reset();
+                                if let Some(track) = app.playing_track().cloned().or_else(|| app.current().cloned()) {
+                                    app.ask_lyrics_now(track);
+                                }
+                            }
+                            ui.close();
+                        }
+                    }
+                });
+            });
+            divider(ui);
+        }
         // Source order: the first enabled source with lyrics for a song is shown; the
         // lyrics toolbar can pick another for that song.
         let names = app.lyric_prefs.order.iter().map(|(p, _)| p.name()).collect::<Vec<_>>().join(" ");
@@ -4741,6 +4815,8 @@ fn settings_themes(app: &mut App, ui: &mut Ui) {
             let has_system = theme::system_accent().is_some();
             let desc = if app.accent_source == AccentSource::File {
                 tr!("settings-accent-desc-file").to_owned()
+            } else if app.accent_source == AccentSource::Album {
+                tr!("settings-accent-desc-album").to_owned()
             } else if has_system {
                 tr!("settings-accent-desc-windows").to_owned()
             } else {
@@ -4755,7 +4831,7 @@ fn settings_themes(app: &mut App, ui: &mut Ui) {
                     let current = app.accent_source;
                     // Custom starts from the colour showing now (before light pages deepen
                     // it, or it would be deepened twice).
-                    let options = [AccentSource::Theme, AccentSource::System, AccentSource::File, AccentSource::Custom(app.base_accent())];
+                    let options = [AccentSource::Theme, AccentSource::Album, AccentSource::System, AccentSource::File, AccentSource::Custom(app.base_accent())];
                     for o in options.into_iter().filter(|o| has_system || *o != AccentSource::System) {
                         let selected = std::mem::discriminant(&o) == std::mem::discriminant(&current);
                         if option_row(ui, o.label(), selected).clicked() {
@@ -4774,6 +4850,12 @@ fn settings_themes(app: &mut App, ui: &mut Ui) {
                     }
                     app.accent_source = p;
                 }
+                if app.accent_source == AccentSource::Album {
+                    ui.add_space(8.0);
+                    let (swatch, _) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::hover());
+                    ui.painter().circle_filled(swatch.center(), 10.0, app.base_accent());
+                    ui.painter().circle_stroke(swatch.center(), 10.0, egui::Stroke::new(1.0, theme::glass(0.25)));
+                }
                 if app.accent_source == AccentSource::File {
                     ui.add_space(8.0);
                     edit |= pill(ui, tr!("settings-edit-file"), None, false).clicked();
@@ -4790,6 +4872,12 @@ fn settings_themes(app: &mut App, ui: &mut Ui) {
                     super::colorpick::button(ui, c, tr!("settings-custom-accent-colour"));
                 }
             });
+            if app.accent_source == AccentSource::Album {
+                divider(ui);
+                setting_row(ui, tr!("settings-accent-album-comp"), Some(tr!("settings-accent-album-comp-desc")), |ui| {
+                    toggle(ui, &mut app.album_accent_comp, tr!("settings-accent-album-comp"));
+                });
+            }
         }
         divider(ui);
         setting_row(ui, tr!("settings-accent-coloured-controls"), Some(tr!("settings-accent-coloured-controls-desc")), |ui| {
@@ -4964,6 +5052,45 @@ fn settings_appearance(app: &mut App, ui: &mut Ui) {
         setting_row(ui, tr!("settings-dim-bright-covers"), Some(tr!("settings-dim-bright-covers-desc")), |ui| {
             toggle(ui, &mut app.dim_bright, tr!("settings-dim-bright-covers"));
         });
+        divider(ui);
+        setting_row(ui, tr!("settings-ambient-beat"), Some(tr!("settings-ambient-beat-desc")), |ui| {
+            toggle(ui, &mut app.ambient_beat, tr!("settings-ambient-beat"));
+        });
+        divider(ui);
+        setting_row(ui, tr!("settings-vinyl-disc"), Some(tr!("settings-vinyl-disc-desc")), |ui| {
+            toggle(ui, &mut app.vinyl_mode, tr!("settings-vinyl-disc"));
+        });
+        if app.vinyl_mode {
+            divider(ui);
+            setting_row(ui, tr!("settings-vinyl-rotate"), Some(tr!("settings-vinyl-rotate-desc")), |ui| {
+                toggle(ui, &mut app.vinyl_rotate, tr!("settings-vinyl-rotate"));
+            });
+            divider(ui);
+            setting_row(ui, tr!("settings-vinyl-beat"), Some(tr!("settings-vinyl-beat-desc")), |ui| {
+                toggle(ui, &mut app.vinyl_beat, tr!("settings-vinyl-beat"));
+            });
+            divider(ui);
+            setting_row(ui, tr!("settings-vinyl-video"), Some(tr!("settings-vinyl-video-desc")), |ui| {
+                toggle(ui, &mut app.video_vinyl, tr!("settings-vinyl-video"));
+            });
+            divider(ui);
+            let spin_desc = tr!("settings-vinyl-speed-desc");
+            setting_row_wide(ui, tr!("settings-vinyl-speed"), Some(spin_desc), SLIDER_W, |ui| {
+                step_slider(ui, &mut app.vinyl_speed, (1.8, 45.0, 0.5), Some(12.0), |v| format!("{v:.1} s"), tr!("settings-vinyl-speed"));
+            });
+            if filter_show(ui, &format!("{} {spin_desc}", tr!("settings-vinyl-speed"))) {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                    for (label, secs) in [("33⅓ RPM", 1.8_f32), ("8 s", 8.0), ("20 s", 20.0), ("35 s", 35.0)] {
+                        let active = (app.vinyl_speed - secs).abs() < 0.35;
+                        if pill(ui, label, None, active).clicked() {
+                            app.vinyl_speed = secs;
+                        }
+                    }
+                });
+                ui.add_space(10.0);
+            }
+        }
     });
     settings_section(ui, tr!("settings-section-motion"), None, None, |ui| {
         setting_row(ui, tr!("settings-animation-speed"), Some(tr!("settings-animation-speed-desc")), |ui| {

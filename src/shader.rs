@@ -660,7 +660,7 @@ impl Shown {
         } else {
             let rgba = self.prev.rgba.iter().zip(&self.cur.rgba).map(|(&a, &b)| (f32::from(a) + (f32::from(b) - f32::from(a)) * blend).round() as u8).collect();
             let brightness = self.prev.brightness + (self.cur.brightness - self.prev.brightness) * blend;
-            Art { rgba, accent: self.cur.accent, brightness }
+            Art { rgba, accent: self.cur.accent, album_accent: self.cur.album_accent, album_accent_comp: self.cur.album_accent_comp, brightness }
         };
         self.prev = out.clone();
         self.cur = next.clone();
@@ -1195,7 +1195,7 @@ mod tests {
     use super::*;
 
     fn flat(v: u8, brightness: f32) -> Art {
-        Art { rgba: vec![v; (SIZE * SIZE * 4) as usize], accent: egui::Color32::WHITE, brightness }
+        Art { rgba: vec![v; (SIZE * SIZE * 4) as usize], accent: egui::Color32::WHITE, album_accent: egui::Color32::WHITE, album_accent_comp: egui::Color32::WHITE, brightness }
     }
 
     /// Now playing's dimming in the default theme: its `np_dim`, darker for bright art.

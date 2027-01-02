@@ -155,6 +155,16 @@ settings-ratings-safe-likes = Perlindungan suka
 settings-ratings-safe-likes-desc = Tahan tombol suka untuk menghapus suka.
 settings-ratings-hold-to-remove = Tahan untuk menghapus suka
 
+## Blocked content & AI
+
+settings-blocked-content = Konten & Artis AI yang Diblokir
+settings-block-soul-over-ai = Blokir artis AI populer (Soul Over AI)
+settings-block-soul-over-ai-desc = Otomatis melewati dan memblokir ~1.370+ artis AI dari database komunitas Soul Over AI
+settings-block-auto-dislike = Otomatis dislike konten yang diblokir
+settings-block-auto-dislike-desc = Mengirim sinyal dislike ke YouTube Music saat melewati artis yang diblokir agar tidak lagi direkomendasikan
+settings-blocked-artists-header = Artis yang diblokir ({ $manual } manual, { $ai } database AI)
+settings-no-blocked-artists = Belum ada artis yang diblokir secara manual. Blokir artis melalui menu konteks lagu untuk menambahkannya di sini.
+
 ## Sound
 
 settings-sound = Suara
@@ -357,6 +367,11 @@ settings-netease-source-desc = Mencari lagu di NetEase Cloud Music berdasarkan j
 settings-lyrics-sources = Sumber lirik
 settings-lyrics-sources-note = Dicoba sesuai urutan ini. Nonaktifkan salah satu untuk melewatinya; menu ⋯ di Sedang diputar dapat digunakan untuk memilih sumber lain untuk satu lagu.
 settings-lyrics-sources-no-key = Better Lyrics, BiniLyrics, QQ Music (Portato), dan KuGou (Legato) hanya berfungsi di rilis resmi Aeri. Sumber lainnya tetap berfungsi di sini.
+settings-lyrics-match = Pencocokan lirik
+settings-lyrics-match-desc = Seberapa ketat selisih durasi lagu saat mencari lirik di NetEase, LRCLib, QQ Music, dan KuGou. Mode lebih longgar lebih mudah menemukan lirik untuk OST/cover, dengan sedikit risiko lirik kurang tepat.
+settings-lyrics-match-strict = Ketat (8d / 4d)
+settings-lyrics-match-balanced = Seimbang (12d / 6d)
+settings-lyrics-match-loose = Longgar (20d / 10d)
 settings-lower = Turun
 settings-higher = Naik
 
@@ -368,6 +383,10 @@ settings-mode = Mode
 settings-accent-desc-file = Mengikuti warna di theme.conf: aksen, teks, dan jika perlu, latar belakang. Simpan filenya dan aplikasi ikut berubah dalam beberapa detik. wallust atau pywal juga bisa menulisnya.
 settings-accent-desc-windows = Warna tema, warna aksen Windows Anda, file warna, atau warna pilihan Anda sendiri.
 settings-accent-desc = Warna tema, file warna, atau warna pilihan Anda sendiri.
+settings-accent-album = Sampul album
+settings-accent-desc-album = Mengekstrak warna cerah secara dinamis dari sampul album yang sedang diputar (algoritma FocusGrow) dengan transisi halus antar lagu.
+settings-accent-album-comp = Warna komplementer album
+settings-accent-album-comp-desc = Geser hue warna album sejauh 180° agar lebih kontras dengan sampul.
 settings-accent-colour = Warna aksen
 settings-edit-file = Edit file
 settings-custom-accent-colour = Warna aksen kustom
@@ -434,6 +453,18 @@ settings-visualizer = Visualisasi
 settings-visualizer-desc = Batang di bawah Sedang diputar bergerak mengikuti musik, dengan warna aksen.
 settings-dim-bright-covers = Redupkan sampul terang
 settings-dim-bright-covers-desc = Gelapkan latar belakang jika sampul album terang, agar lirik dan judul di atasnya tetap nyaman dibaca. Sampul gelap dibiarkan apa adanya.
+settings-ambient-beat = Denyut latar (Ambient beat)
+settings-ambient-beat-desc = Cahaya aksen di belakang Sedang diputar yang berdenyut mengikuti ketukan bass.
+settings-vinyl-disc = Piringan vinyl
+settings-vinyl-disc-desc = Menampilkan sampul sebagai piringan vinyl berpinggir tipis dengan poros metalik di semua tema, termasuk piringan mini mengambang saat menjelajah.
+settings-vinyl-rotate = Putar vinyl
+settings-vinyl-rotate-desc = Memutar piringan vinyl secara halus saat musik sedang diputar.
+settings-vinyl-beat = Denyut vinyl
+settings-vinyl-beat-desc = Membuat piringan vinyl dan cahaya tepinya berdenyut mengikuti ketukan bass.
+settings-vinyl-video = Video di vinyl
+settings-vinyl-video-desc = Membungkus video musik di dalam piringan vinyl berputar lengkap dengan lirik di sampingnya.
+settings-vinyl-speed = Kecepatan putar vinyl
+settings-vinyl-speed-desc = Detik per satu putaran penuh (1,8 d = 33⅓ RPM, hingga 45 d untuk putaran santai).
 settings-font = Font
 settings-font-desc = Untuk seluruh aplikasi dan lirik. Font apa pun yang terpasang di PC ini bisa dipakai, misalnya yang dibuat khusus untuk bahasa Anda.
 settings-themes = Tema

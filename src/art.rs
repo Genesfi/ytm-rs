@@ -44,6 +44,10 @@ pub struct Art {
     /// highlights). A greyscale cover gets a neutral grey instead, so the UI never
     /// wears a hue the sleeve doesn't have.
     pub accent: Color32,
+    /// Dynamic album accent colour extracted with FocusGrow's grid-averaging HSL algorithm.
+    pub album_accent: Color32,
+    /// 180-degree complementary hue variant of [`Self::album_accent`].
+    pub album_accent_comp: Color32,
     /// How bright the cover is overall, 0..1.
     pub brightness: f32,
 }
@@ -118,8 +122,13 @@ fn process_rgb(img: &image::RgbImage) -> Art {
 /// The accent, tint and blur of a cover already SIZE×SIZE.
 fn process_small(small: &image::RgbImage) -> Art {
     let look = analyse(small);
+    let album_accent = extract_album_accent(small, false);
+    let album_accent_comp = extract_album_accent(small, true);
     let px: Vec<[f32; 3]> = small.pixels().map(|p| [p[0] as f32, p[1] as f32, p[2] as f32]).collect();
-    backdrop(px, &look)
+    let mut art = backdrop(px, &look);
+    art.album_accent = album_accent;
+    art.album_accent_comp = album_accent_comp;
+    art
 }
 
 /// A frame of an animated cover as the cover art, as a still cover's would be (accent,
@@ -191,7 +200,13 @@ fn backdrop(mut px: Vec<[f32; 3]>, look: &Look) -> Art {
         px = box_blur(&px, SIZE as usize, 6);
     }
     let rgba = px.iter().flat_map(|p| [linear_to_srgb(p[0]), linear_to_srgb(p[1]), linear_to_srgb(p[2]), 255]).collect();
-    Art { rgba, accent: readable(look.accent), brightness }
+    Art {
+        rgba,
+        accent: readable(look.accent),
+        album_accent: readable(look.accent),
+        album_accent_comp: readable(look.accent),
+        brightness,
+    }
 }
 
 fn srgb_to_linear(v: f32) -> f32 {
@@ -235,7 +250,13 @@ pub fn from_frame(frame: &egui::ColorImage) -> Option<Art> {
         px = box_blur(&px, n, 4);
     }
     let rgba = px.iter().flat_map(|p| [p[0] as u8, p[1] as u8, p[2] as u8, 255]).collect();
-    Some(Art { rgba, accent: Color32::WHITE, brightness })
+    Some(Art {
+        rgba,
+        accent: Color32::WHITE,
+        album_accent: Color32::from_rgb(0xF1, 0xF5, 0xF9),
+        album_accent_comp: Color32::from_rgb(0xF1, 0xF5, 0xF9),
+        brightness,
+    })
 }
 
 fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
@@ -505,7 +526,112 @@ pub fn idle() -> Art {
             rgba.extend_from_slice(&[r as u8, g as u8, b as u8, 255]);
         }
     }
-    Art { rgba, accent: crate::theme::RED, brightness: 0.0 }
+    Art {
+        rgba,
+        accent: crate::theme::RED,
+        album_accent: crate::theme::RED,
+        album_accent_comp: Color32::from_rgb(0x4e, 0xff, 0xe3),
+        brightness: 0.0,
+    }
+}
+
+/// Extracts a dynamic, vivid accent color from an album cover using FocusGrow's algorithm.
+pub fn extract_album_accent(img: &image::RgbImage, use_complementary: bool) -> Color32 {
+    let (w, h) = img.dimensions();
+    if w == 0 || h == 0 {
+        return Color32::from_rgb(0xF1, 0xF5, 0xF9);
+    }
+    let step_x = (w / 32).max(1);
+    let step_y = (h / 32).max(1);
+    let mut total_sampled: usize = 0;
+    let mut color_count: usize = 0;
+    let (mut sum_r, mut sum_g, mut sum_b) = (0.0_f64, 0.0_f64, 0.0_f64);
+    let mut y = 0;
+    while y < h {
+        let mut x = 0;
+        while x < w {
+            let p = img.get_pixel(x, y);
+            let (r, g, b) = (p[0], p[1], p[2]);
+            total_sampled += 1;
+            let max_c = r.max(g).max(b);
+            let min_c = r.min(g).min(b);
+            if max_c > 20 && max_c < 250 {
+                let sat = (max_c - min_c) as f64 / max_c as f64;
+                if sat > 0.22 {
+                    sum_r += r as f64;
+                    sum_g += g as f64;
+                    sum_b += b as f64;
+                    color_count += 1;
+                }
+            }
+            x += step_x;
+        }
+        y += step_y;
+    }
+    let min_colored = (total_sampled / 10).max(12);
+    if color_count < min_colored {
+        return Color32::from_rgb(0xF1, 0xF5, 0xF9);
+    }
+    let (mut hue, mut sat, mut light) = rgb_to_hsl(
+        (sum_r / color_count as f64) / 255.0,
+        (sum_g / color_count as f64) / 255.0,
+        (sum_b / color_count as f64) / 255.0,
+    );
+    if use_complementary && sat > 0.08 {
+        hue = (hue + 0.5) % 1.0;
+        sat = sat.max(0.76);
+        light = light.clamp(0.56, 0.72);
+    } else {
+        sat = sat.max(0.65);
+        light = light.clamp(0.55, 0.75);
+    }
+    let (r, g, b) = hsl_to_rgb(hue, sat, light);
+    if 0.299 * r + 0.587 * g + 0.114 * b < 0.12 {
+        return Color32::from_rgb(0x80, 0xD8, 0xFF);
+    }
+    Color32::from_rgb(
+        (r * 255.0).round().clamp(0.0, 255.0) as u8,
+        (g * 255.0).round().clamp(0.0, 255.0) as u8,
+        (b * 255.0).round().clamp(0.0, 255.0) as u8,
+    )
+}
+
+fn rgb_to_hsl(r: f64, g: f64, b: f64) -> (f64, f64, f64) {
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let l = (max + min) * 0.5;
+    let d = max - min;
+    if d <= 1e-6 {
+        return (0.0, 0.0, l);
+    }
+    let s = if l > 0.5 { d / (2.0 - max - min) } else { d / (max + min) };
+    let mut h = if (max - r).abs() < 1e-6 {
+        (g - b) / d + if g < b { 6.0 } else { 0.0 }
+    } else if (max - g).abs() < 1e-6 {
+        (b - r) / d + 2.0
+    } else {
+        (r - g) / d + 4.0
+    };
+    h /= 6.0;
+    (h.rem_euclid(1.0), s.clamp(0.0, 1.0), l.clamp(0.0, 1.0))
+}
+
+fn hsl_to_rgb(h: f64, s: f64, l: f64) -> (f64, f64, f64) {
+    if s <= 1e-6 {
+        return (l, l, l);
+    }
+    let q = if l < 0.5 { l * (1.0 + s) } else { l + s - l * s };
+    let p = 2.0 * l - q;
+    (hue_to_rgb(p, q, h + 1.0 / 3.0), hue_to_rgb(p, q, h), hue_to_rgb(p, q, h - 1.0 / 3.0))
+}
+
+fn hue_to_rgb(p: f64, q: f64, mut t: f64) -> f64 {
+    if t < 0.0 { t += 1.0; }
+    if t > 1.0 { t -= 1.0; }
+    if t < 1.0 / 6.0 { return p + (q - p) * 6.0 * t; }
+    if t < 0.5 { return q; }
+    if t < 2.0 / 3.0 { return p + (q - p) * (2.0 / 3.0 - t) * 6.0; }
+    p
 }
 
 /// Below this, a background behind white text is left as the theme has it.
@@ -536,7 +662,7 @@ mod tests {
     /// that reads the same.
     #[test]
     fn a_backdrop_s_light_is_its_lighter_parts() {
-        let art = |px: Vec<[u8; 4]>| Art { rgba: px.concat(), accent: Color32::WHITE, brightness: 0.0 };
+        let art = |px: Vec<[u8; 4]>| Art { rgba: px.concat(), accent: Color32::WHITE, album_accent: Color32::WHITE, album_accent_comp: Color32::WHITE, brightness: 0.0 };
         let mut px = vec![[20, 20, 20, 255]; 80];
         px.extend([[90, 90, 90, 255]; 20]);
         assert!((art(px).light() - 90.0 / 255.0).abs() < 0.005);

@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use crate::lyrics::{Line, LyricsSet, Provider, SyncKind};
+use crate::lyrics::{Line, LyricsSet, MatchTolerance, Provider, SyncKind};
 use crate::preset::{LyricStyle, Preset, Weight};
 
 /// Offsets are seconds taken off the lyrics clock: positive shows lyrics later.
@@ -31,6 +31,8 @@ pub struct Prefs {
     /// The theme whose lyrics look the lyrics take (its fonts, sweep, glow, blur and
     /// breaks), the rest of the app keeping its own. `None`: the theme in use.
     pub look: Option<String>,
+    /// Duration matching tolerance for search-based lyric providers.
+    pub match_tolerance: MatchTolerance,
 }
 
 /// The range and step of the lyrics text size setting.
@@ -116,6 +118,7 @@ impl Prefs {
             deco_scale: super::shell::load_factor(get("lyric_deco_scale"), DECO_SCALE),
             // Kept when it isn't here (`look_here`): it may be on its way (`theme_restored`).
             look: get("lyric_look").map(|id| crate::preset::current_id(&id).to_owned()).filter(|id| crate::preset::valid_id(id)),
+            match_tolerance: get("lyric_match_tolerance").and_then(|v| MatchTolerance::from_key(&v)).unwrap_or_default(),
             song_offsets: get("lyric_song_offsets")
                 .and_then(|s| serde_json::from_str::<HashMap<String, f32>>(&s).ok())
                 .map(|m| m.into_iter().map(|(k, v)| (saved_offset_key(k), v)).collect())
@@ -170,6 +173,7 @@ impl Prefs {
         storage.set_string("lyric_weight", self.weight.map_or("", Weight::key).to_owned());
         storage.set_string("lyric_deco_scale", format!("{:.2}", self.deco_scale));
         storage.set_string("lyric_look", self.look.clone().unwrap_or_default());
+        storage.set_string("lyric_match_tolerance", self.match_tolerance.key().to_owned());
         // Sorted, so the same settings always save as the same text (a `HashMap`'s order
         // changes from run to run, which would rewrite the file with nothing changed).
         let offsets: BTreeMap<&String, &f32> = self.song_offsets.iter().collect();

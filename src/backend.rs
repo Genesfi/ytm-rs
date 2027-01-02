@@ -1553,6 +1553,7 @@ pub struct Backend {
     /// (repeat one, restart) doesn't download it again.
     current: StreamSlot,
     jsc: Arc<jsc::Solver>,
+    potoken: Arc<crate::potoken::PoTokenClient>,
     /// Whether the signed-in account has Premium; checked once per sign-in. A failed
     /// check is retried no sooner than `PREMIUM_RETRY` later.
     premium: Arc<tokio::sync::Mutex<Result<bool, Option<std::time::Instant>>>>,
@@ -1614,13 +1615,14 @@ impl Backend {
         let lyrics = Arc::new(lyrics::Client::new(http.clone(), &data_dir));
         let translate = Arc::new(crate::translate::Client::new(http, &data_dir));
         let jsc = Arc::new(jsc::Solver::new(&data_dir));
+        let potoken = Arc::new(crate::potoken::PoTokenClient::new(&data_dir));
         let api = Arc::new(ytmapi::Api::new(&data_dir));
         if crate::proxy::needs_relay()
             && let Err(e) = rt.block_on(crate::proxy::start_relay())
         {
             log::warn!("proxy relay: {e:#}");
         }
-        let backend = Self { rt: Arc::new(rt), api, tx, audio, wake, prefetched: Default::default(), staged: Default::default(), current: Default::default(), data_dir, lyrics, translate, jsc, premium: Arc::new(tokio::sync::Mutex::new(Err(None))), hq: Default::default(), audio_cache: Default::default(), audio_cache_writes: Default::default(), backup_stream: Default::default(), music_premium: Default::default(), clean: Default::default(), visionos_hls: Default::default(), refusals: Default::default(), lookups: Default::default(), listed: Default::default(), ytdlp_runs: Default::default(), tv: Default::default(), prefetch_for: Default::default(), songs: Default::default(), batch: Default::default(), new_playlists: Default::default() };
+        let backend = Self { rt: Arc::new(rt), api, tx, audio, wake, prefetched: Default::default(), staged: Default::default(), current: Default::default(), data_dir, lyrics, translate, jsc, potoken, premium: Arc::new(tokio::sync::Mutex::new(Err(None))), hq: Default::default(), audio_cache: Default::default(), audio_cache_writes: Default::default(), backup_stream: Default::default(), music_premium: Default::default(), clean: Default::default(), visionos_hls: Default::default(), refusals: Default::default(), lookups: Default::default(), listed: Default::default(), ytdlp_runs: Default::default(), tv: Default::default(), prefetch_for: Default::default(), songs: Default::default(), batch: Default::default(), new_playlists: Default::default() };
         backend.keep_signed_in();
         Ok(backend)
     }
@@ -4574,6 +4576,7 @@ impl Backend {
             Err(e) if video_elsewhere(&e) => e,
             Err(e) => return Err(e),
             Ok(mut s) => {
+                self.potoken.close_if_running();
                 s.made_for = Some(Arc::new(innertube::MadeFor::new(vd.to_owned(), &s.url)));
                 return Ok(s);
             }
@@ -4589,16 +4592,26 @@ impl Backend {
                 }
             }
         }
-        if self.api.account().is_none() {
+        let Some(session) = self.api.account() else {
             return Err(e);
-        }
+        };
         match self.ytdlp_video(video_id, max_height, cancel).await {
             Ok(s) => {
                 log::info!("video of {video_id}: visionOS said {e}; yt-dlp has it");
                 Ok(s)
             }
             Err(other) if other.is::<ytdlp::Cancelled>() => Err(other),
-            Err(other) => Err(anyhow::anyhow!("{e:#}; yt-dlp: {other:#}")),
+            Err(other) => {
+                let pot = self.webmusic_po_token(&session, video_id).await.ok().flatten();
+                let pt = pot.as_ref().map(|(vd, tok)| webmusic::PoToken { visitor_data: vd, player: &tok.player, stream: &tok.stream });
+                match session.video_stream_with_pot(&self.http(), &self.jsc, video_id, max_height.into(), pt.as_ref()).await {
+                    Ok(s) => {
+                        log::info!("video of {video_id}: visionOS said {e}; WebMusic + PO Token has it");
+                        Ok(s)
+                    }
+                    Err(web_err) => Err(anyhow::anyhow!("{e:#}; yt-dlp: {other:#}; webmusic: {web_err:#}")),
+                }
+            }
         }
     }
 
@@ -4676,7 +4689,8 @@ impl Backend {
         let safari = want == Want::Play && self.backup_stream.load(Ordering::Relaxed);
         let mut last = None;
         let mut feed_asked = false;
-        for source in signed_in_order(premium, safari, blocked, |s| self.refused(video_id, s)) {
+        let order = signed_in_order(premium, safari, blocked, |s| self.refused(video_id, s));
+        for &source in &order {
             // Should visionOS ask to sign in for an episode of a podcast added by RSS
             // (it says those aren't available too), the web player has its file. (The TV
             // player goes first: it's one quick request, and has no such file to play.)
@@ -4698,6 +4712,22 @@ impl Backend {
         }
         if !feed_asked && let Some(s) = self.rss_episode(session, video_id).await? {
             return Ok((Source::Feed, s));
+        }
+        if !self.refused(video_id, Source::SafariHls) && !order.contains(&Source::SafariHls) {
+            log::warn!("{video_id}: signed-in players failed; trying Safari HLS fallback");
+            match self.resolve_from(Source::SafariHls, video_id, want, cancel).await {
+                Ok(s) => return Ok((Source::SafariHls, s)),
+                Err(e) if e.is::<ytdlp::Cancelled>() => return Err(e),
+                Err(e) => log::warn!("{video_id}: Safari HLS fallback failed ({e:#})"),
+            }
+        }
+        if !self.refused(video_id, Source::WebMusic) && !order.contains(&Source::WebMusic) {
+            log::warn!("{video_id}: trying WebMusic + PO Token fallback");
+            match self.resolve_from(Source::WebMusic, video_id, want, cancel).await {
+                Ok(s) => return Ok((Source::WebMusic, s)),
+                Err(e) if e.is::<ytdlp::Cancelled>() => return Err(e),
+                Err(e) => log::warn!("{video_id}: WebMusic + PO Token fallback failed ({e:#})"),
+            }
         }
         Err(last.unwrap_or_else(|| anyhow::anyhow!("{}", crate::tr!("backend-stream-refused"))))
     }
@@ -4772,7 +4802,13 @@ impl Backend {
             }
             Source::WebMusic => {
                 let session = self.api.account().ok_or_else(|| anyhow::anyhow!("signed out"))?;
-                match session.audio_stream(&self.http(), &self.jsc, video_id, want).await? {
+                let pot = self.webmusic_po_token(&session, video_id).await?;
+                let pt = pot.as_ref().map(|(vd, tok)| webmusic::PoToken {
+                    visitor_data: vd,
+                    player: &tok.player,
+                    stream: &tok.stream,
+                });
+                match session.audio_stream_with_pot(&self.http(), &self.jsc, video_id, want, pt.as_ref()).await? {
                     webmusic::Audio::YouTube(s) => plain(s, webmusic::UA, Origin::Premium),
                     webmusic::Audio::Feed(feed) => self.feed_stream(feed).await?,
                 }
@@ -4993,6 +5029,15 @@ impl Backend {
     }
 
     /// The file, and what its URL was made for: the visitor ID of the ask that was answered.
+    async fn webmusic_po_token(&self, session: &webmusic::Session, video_id: &str) -> anyhow::Result<Option<(String, crate::potoken::PoTokens)>> {
+        if self.is_premium(session).await {
+            return Ok(None);
+        }
+        let vd = self.api.visitor_data(false).await?;
+        let tok = self.potoken.mint(&vd, video_id).await?;
+        Ok(Some((vd, tok)))
+    }
+
     async fn visionos_stream(&self, video_id: &str, want: Want) -> anyhow::Result<(innertube::Stream, innertube::MadeFor)> {
         let (stream, visitor) = ask_visionos(crate::proxy::ways(), true, |http, fresh| async move {
             let vd = self.api.visitor_data(fresh).await?;
@@ -5035,6 +5080,10 @@ impl Backend {
             drop(prefetched);
             self.drop_next(next);
         }
+    }
+
+    pub fn set_lyric_match_tolerance(&self, mode: lyrics::MatchTolerance) {
+        self.lyrics.set_match_tolerance(mode);
     }
 
     pub fn set_backup_stream(&self, on: bool) {

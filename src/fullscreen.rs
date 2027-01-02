@@ -341,7 +341,7 @@ mod imp {
             DWM_WINDOW_CORNER_PREFERENCE, DWMNCRENDERINGPOLICY, DWMNCRP_DISABLED, DWMNCRP_USEWINDOWSTYLE, DWMWA_BORDER_COLOR, DWMWA_COLOR_DEFAULT, DWMWA_COLOR_NONE, DWMWA_NCRENDERING_POLICY,
             DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DEFAULT, DWMWCP_DONOTROUND, DwmSetWindowAttribute,
         };
-        use windows::Win32::Graphics::Gdi::{CreateRoundRectRgn, SetWindowRgn};
+        use windows::Win32::Graphics::Gdi::{CreateEllipticRgn, CreateRoundRectRgn, SetWindowRgn};
         let Some(&h) = WINDOW.get() else { return false };
         let hwnd = HWND(h as *mut _);
         let (policy, border, corners): (DWMNCRENDERINGPOLICY, u32, DWM_WINDOW_CORNER_PREFERENCE) = match shape {
@@ -351,7 +351,13 @@ mod imp {
         // SAFETY: the app's own window; once set, the system owns the region. The border color
         // and corners are Windows 11's: older Windows says no, which is fine.
         unsafe {
-            let region = shape.map(|(left, top, right, bottom, d)| CreateRoundRectRgn(left, top, right + 1, bottom + 1, d, d));
+            let region = shape.map(|(left, top, right, bottom, d)| {
+                if d >= (right - left) && d >= (bottom - top) {
+                    CreateEllipticRgn(left, top, right + 1, bottom + 1)
+                } else {
+                    CreateRoundRectRgn(left, top, right + 1, bottom + 1, d, d)
+                }
+            });
             SetWindowRgn(hwnd, region, true);
             let _ = DwmSetWindowAttribute(hwnd, DWMWA_NCRENDERING_POLICY, &policy as *const _ as *const _, size_of_val(&policy) as u32);
             let _ = DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, &border as *const _ as *const _, size_of_val(&border) as u32);

@@ -5,6 +5,7 @@
 
 mod ab_loop;
 mod account;
+mod blocklist;
 mod actions;
 mod aerilink;
 mod arrive;
@@ -246,6 +247,8 @@ fn start_page(choice: &Page, logged_in: bool, podcasts: bool, kept: bool) -> Pag
 pub enum AccentSource {
     /// The theme's own: a fixed colour, the cover's, or the system's.
     Theme,
+    /// Dynamic vivid accent colour extracted from the playing album cover (FocusGrow algorithm).
+    Album,
     /// The system accent colour, whatever the theme.
     System,
     /// `theme.conf` (every colour) or `accent.txt` (just this one) in the data folder, for
@@ -255,10 +258,11 @@ pub enum AccentSource {
 }
 
 impl AccentSource {
-    /// Saved as "" (theme), "system", "file" or "#rrggbb"; older versions read "system"
-    /// and "file" as the theme's.
+    /// Saved as "" (theme), "album", "system", "file" or "#rrggbb"; older versions read
+    /// unknown values as the theme's.
     fn from_key(v: &str) -> Self {
         match v {
+            "album" => Self::Album,
             "system" => Self::System,
             "file" => Self::File,
             v => crate::preset::hex(v).map_or(Self::Theme, Self::Custom),
@@ -268,6 +272,7 @@ impl AccentSource {
     fn key(self) -> String {
         match self {
             Self::Theme => String::new(),
+            Self::Album => "album".into(),
             Self::System => "system".into(),
             Self::File => "file".into(),
             Self::Custom(c) => egui::ecolor::HexColor::Hex6(c).to_string(),
@@ -277,6 +282,7 @@ impl AccentSource {
     pub fn label(self) -> &'static str {
         match self {
             Self::Theme => crate::tr!("ui-theme"),
+            Self::Album => crate::tr!("settings-accent-album"),
             Self::System => crate::tr!("ui-system"),
             Self::File => crate::tr!("ui-from-file"),
             Self::Custom(_) => crate::tr!("settings-custom"),
@@ -383,6 +389,10 @@ pub enum Action {
     /// Hide artist (true) or Unhide artist (false), by the ids known (`hidden::artist_ids`).
     HideArtist { ids: Vec<String>, name: String, hide: bool },
     Share(Target),
+    BlockArtist(String),
+    UnblockArtist(String),
+    BlockSong(Track),
+    UnblockSong(String),
     /// Keep a playlist at the top of the sidebar and Library › Playlists (true), or not.
     Pin(String, bool),
     /// Leave a playlist out of the sidebar (true), or show it there again. Only in the app:
@@ -681,6 +691,11 @@ pub struct App {
     lastfm_user: Option<String>,
     lastfm_busy: Arc<AtomicBool>,
     lastfm_result: Arc<std::sync::Mutex<Option<Result<String, String>>>>,
+    bridge: Option<crate::bridge::Bridge>,
+    bridge_retry: Option<std::time::Instant>,
+    bridge_track: Option<(String, String, String, u64)>,
+    bridge_playing: Option<bool>,
+    blocklist: blocklist::Blocklist,
     /// The ListenBrainz account listens go to; the token being typed, a check of it in
     /// progress and its outcome.
     listenbrainz_user: Option<String>,
@@ -1113,6 +1128,11 @@ pub struct App {
     appearance: theme::Appearance,
     /// The theme's accent colour, the system's or the listener's own.
     accent_source: AccentSource,
+    album_accent_comp: bool,
+    album_accent: Color32,
+    album_accent_comp_color: Color32,
+    album_accent_shown: Color32,
+    album_accent_last_frame: f64,
     /// The play button and volume slider in the accent colour, like the progress line.
     accent_controls: bool,
     anim_bg: bool,
@@ -1336,6 +1356,14 @@ pub struct App {
     lyric_clock: lyric_prefs::Clock,
     /// Rotation of a "record" cover (radians); advances only while playing.
     record_angle: f64,
+    vinyl_mode: bool,
+    vinyl_rotate: bool,
+    vinyl_speed: f32,
+    vinyl_beat: bool,
+    video_vinyl: bool,
+    ambient_beat: bool,
+    beat_smooth: f32,
+    beat_last_frame: f64,
 
     // account / misc
     logged_in: bool,
@@ -1728,6 +1756,10 @@ impl App {
         let recap = recap::Recap::new(backend.data_dir());
         let recognized = recognized::Recognized::load(backend.data_dir());
         let (pinned_a, pinned_b) = distinct_pins(pinned(get("pinned_a"), get("pinned_a_name")), pinned(get("pinned_b"), get("pinned_b_name")));
+        // Downloaded files' lyrics follow the same source order and picks.
+        let lyric_prefs = lyric_prefs::Prefs::load(&get);
+        lyric_prefs.share();
+        backend.set_lyric_match_tolerance(lyric_prefs.match_tolerance);
         let mut app = Self {
             song_sound: song_sound::SongSound::load(backend.data_dir(), get("podcast_speed").and_then(|v| v.parse::<f32>().ok()).filter(|v| v.is_finite()).unwrap_or(1.0).clamp(crate::audio::tempo::MIN_SPEED, crate::audio::tempo::MAX_SPEED)),
             backend,
@@ -1749,6 +1781,11 @@ impl App {
             lastfm_user: crate::lastfm::user(),
             lastfm_busy: Default::default(),
             lastfm_result: Default::default(),
+            bridge: None,
+            bridge_retry: None,
+            bridge_track: None,
+            bridge_playing: None,
+            blocklist: blocklist::Blocklist::load(get),
             scrobble: None,
             resume_at: None,
             joining: None,
@@ -2057,6 +2094,11 @@ impl App {
             // Dev hook: YTM_APPEARANCE=light|dark|system tries a mode without saving it.
             appearance: theme::Appearance::from_key(&dev_var("YTM_APPEARANCE").map(str::to_owned).or_else(|| get("appearance")).unwrap_or_default()),
             accent_source: AccentSource::from_key(&get("custom_accent").unwrap_or_default()),
+            album_accent_comp: get("album_accent_comp").is_some_and(|v| v == "1"),
+            album_accent: theme::RED,
+            album_accent_comp_color: Color32::from_rgb(0x4e, 0xff, 0xe3),
+            album_accent_shown: theme::RED,
+            album_accent_last_frame: 0.0,
             accent_controls: get("accent_controls").is_some_and(|v| v == "1"),
             anim_bg: get("anim_bg").is_none_or(|v| v == "1"),
             bg_speed: shell::load_factor(get("bg_speed"), shell::BG_SPEED),
@@ -2178,15 +2220,18 @@ impl App {
             lyrics_full_rate: get("lyrics_full_rate").is_some_and(|v| v == "1"),
             full_rate_frame: false,
             quick_frames: false,
-            lyric_prefs: {
-                // Downloaded files' lyrics follow the same source order and picks.
-                let p = lyric_prefs::Prefs::load(&get);
-                p.share();
-                p
-            },
+            lyric_prefs,
             lyric_view: Default::default(),
             lyric_clock: Default::default(),
             record_angle: 0.0,
+            vinyl_mode: get("vinyl_mode").is_some_and(|v| v == "1"),
+            vinyl_rotate: get("vinyl_rotate").is_none_or(|v| v == "1"),
+            vinyl_speed: get("vinyl_speed").and_then(|v| v.parse::<f32>().ok()).unwrap_or(12.0).clamp(1.8, 45.0),
+            vinyl_beat: get("vinyl_beat").is_none_or(|v| v == "1"),
+            video_vinyl: get("video_vinyl").is_none_or(|v| v == "1"),
+            ambient_beat: get("ambient_beat").is_none_or(|v| v == "1"),
+            beat_smooth: 0.0,
+            beat_last_frame: 0.0,
             logged_in,
             signing_in: Default::default(),
             cookie_import_open: false,
@@ -2709,9 +2754,33 @@ impl App {
     fn base_accent(&self) -> Color32 {
         match self.accent_source {
             AccentSource::Custom(c) => c,
+            AccentSource::Album => self.album_accent_shown,
             AccentSource::System => theme::system_accent().unwrap_or_else(|| self.look().accent(self.cover_accent())),
             AccentSource::File => (self.file_theme().accent).or_else(|| theme::file_accent(&self.accent_file())).unwrap_or_else(|| self.look().accent(self.cover_accent())),
             AccentSource::Theme => self.look().accent(self.cover_accent()),
+        }
+    }
+
+    /// Smoothly crossfade `album_accent_shown` toward the active album art color.
+    fn tick_album_accent(&mut self, ctx: &egui::Context, now: f64) {
+        let target = if self.album_accent_comp { self.album_accent_comp_color } else { self.album_accent };
+        let dt = if self.album_accent_last_frame > 0.0 {
+            (now - self.album_accent_last_frame).clamp(0.0, 0.1) as f32
+        } else {
+            1.0
+        };
+        self.album_accent_last_frame = now;
+        if self.album_accent_shown == target {
+            return;
+        }
+        let k = 1.0 - (-dt / 0.18).exp();
+        let next = theme::lerp_color(self.album_accent_shown, target, k);
+        let close = (next.r() as i16 - target.r() as i16).abs() <= 1
+            && (next.g() as i16 - target.g() as i16).abs() <= 1
+            && (next.b() as i16 - target.b() as i16).abs() <= 1;
+        self.album_accent_shown = if close { target } else { next };
+        if self.accent_source == AccentSource::Album && !close && !self.window_hidden {
+            pace::repaint_after(ctx, Duration::from_millis(16));
         }
     }
 
@@ -2783,6 +2852,8 @@ impl App {
         let blend = self.art_blend_at(now);
         self.accent_from = theme::lerp_color(self.accent_from, self.accent, blend);
         self.accent = art.accent;
+        self.album_accent = art.album_accent;
+        self.album_accent_comp_color = art.album_accent_comp;
         self.art_prev.hand_over(self.art_brightness, blend);
         self.art_brightness = art.brightness;
         if let Some(bg) = &self.bg {
@@ -3010,10 +3081,19 @@ fn focus_mini_request(
     None
 }
 
+impl App {
+    /// Circular vinyl picture-in-picture is up: keep corners transparent and hide DWM backdrop.
+    fn vinyl_pip_showing(&self) -> bool {
+        self.mini.video_showing()
+            && self.vinyl_mode
+            && ((self.shown_video().is_some() && self.video_vinyl) || (self.shown_video().is_none() && self.current().is_some()))
+    }
+}
+
 impl eframe::App for App {
     /// With a window material, nothing under the pages but what they paint.
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        if self.mini.pill_showing() || crate::backdrop::active() != crate::backdrop::Backdrop::None {
+        if self.mini.pill_showing() || self.vinyl_pip_showing() || crate::backdrop::active() != crate::backdrop::Backdrop::None {
             return [0.0; 4];
         }
         // Opaque: a see-through window (made for the pill) mustn't show the desktop here.
@@ -3074,6 +3154,7 @@ impl eframe::App for App {
         }
         self.sync_look();
         self.pump(ctx, now);
+        self.tick_album_accent(ctx, now);
         self.sync_history_queue();
         self.sync_sleep();
         self.sync_staged();
@@ -3253,6 +3334,8 @@ impl eframe::App for App {
         self.sync_discord(ctx);
         self.sync_song_notification(ctx);
         self.sync_scrobbles();
+        self.blocklist.share_with_ui(ctx);
+        self.sync_bridge(ctx, frame);
         self.sync_history(ctx);
         self.sync_server_queue(refocused, now);
         self.tick_updates(ctx, now);
@@ -3390,7 +3473,8 @@ impl eframe::App for App {
         // The mini player, or nothing but the background while the window changes size.
         let layout = self.mini.layout(&ctx);
         // Only the player bar shows the window's material once the pages are covered.
-        crate::backdrop::follow(crate::backdrop::shows() && !self.mini.pill_showing(), light && (np < 1.0 || layout != mini::Layout::Full));
+        let shaped = self.mini.pill_showing() || self.vinyl_pip_showing();
+        crate::backdrop::follow(crate::backdrop::shows() && !shaped, light && (np < 1.0 || layout != mini::Layout::Full));
         #[cfg(target_os = "linux")]
         theme::sync_window_theme(&ctx, self.light_pages(&ctx));
         // The installed fonts arrived: the theme's can be loaded now. Not the first frame,
@@ -3620,11 +3704,13 @@ impl eframe::App for App {
                 shell::sidebar_resize_settle(self, &ctx);
             }
             let q = theme::anim_bool(&ctx, "queue-drawer", self.queue_open && !self.np_open, 0.25).min(1.0);
+            let mut queue_w = 0.0f32;
             if q > 0.01 && screen.width() < 1000.0 {
                 // No room to give it without crushing the page: it floats over that instead,
                 // no wider than its default, since it has no edge to drag narrower here.
                 let w = shell::queue_w(self, (screen.width() - 40.0).min(shell::QUEUE_W.1));
-                let r = egui::Rect::from_min_size(egui::pos2(screen.right() - w * q, screen.top()), egui::vec2(w, screen.height() - self.bar_height()));
+                queue_w = w * q;
+                let r = egui::Rect::from_min_size(egui::pos2(screen.right() - queue_w, screen.top()), egui::vec2(w, screen.height() - self.bar_height()));
                 self.queue_float = Some(r);
                 // Read before the drawer draws: a click closes its menus as they're drawn. The first
                 // sees one the sidebar already closed that way, the second one yet to draw.
@@ -3647,8 +3733,9 @@ impl eframe::App for App {
                 // As wide as it was dragged, leaving the page room beside it.
                 let room = screen.width() - side_w - shell::QUEUE_PAGE_MIN;
                 let w = shell::queue_w(self, room);
+                queue_w = w * q;
                 let panel = egui::Panel::right("queue").resizable(false)
-                    .exact_size(w * q)
+                    .exact_size(queue_w)
                     .frame(egui::Frame::new().fill(theme::panel(0.42)).inner_margin(egui::Margin::symmetric(14, 16)))
                     .show_separator_line(false)
                     .show(ui, |ui| shell::queue_drawer(self, ui));
@@ -3660,6 +3747,7 @@ impl eframe::App for App {
                     queue_foot = Some(panel.response.rect.with_min_y(screen.bottom() - self.bar_height()));
                 }
             }
+            ctx.data_mut(|d| d.insert_temp(egui::Id::unique("queue-shown-w"), queue_w));
             // After Up next, so a full-height drawer reaches the window's bottom beside the
             // floating player bar instead of stopping above it (#1217).
             if beside_bar {
@@ -3734,6 +3822,10 @@ impl eframe::App for App {
             }
             shell::floating_bar(self, &mut bar, r, now);
             theme::set_mode(&ctx, pages);
+        }
+        let queue_w = ctx.data(|d| d.get_temp::<f32>(egui::Id::unique("queue-shown-w"))).unwrap_or(0.0);
+        if !self.settings_open && !covered {
+            nowplaying::floating_mini_vinyl(self, &ctx, screen, queue_w, np, now);
         }
         // Settings, over the pages; the player bar below it stays in reach. Now playing
         // opening over it closes it.
@@ -3950,6 +4042,7 @@ impl App {
         storage.set_string("repeat", repeat.into());
         let b = |v: bool| if v { "1" } else { "0" }.to_owned();
         storage.set_string("autoplay", b(self.autoplay));
+        self.blocklist.save(storage);
         storage.set_string("autoplay_related", b(self.autoplay_related));
         storage.set_string("double_click_to_play", b(self.double_click_to_play));
         storage.set_string("queue_up_next", b(self.queue_up_next));
@@ -4090,6 +4183,13 @@ impl App {
             storage.set_string("font", theme::font_choice());
         }
         storage.set_string("lyric_font", theme::lyric_font_choice());
+        storage.set_string("album_accent_comp", b(self.album_accent_comp));
+        storage.set_string("vinyl_mode", b(self.vinyl_mode));
+        storage.set_string("vinyl_rotate", b(self.vinyl_rotate));
+        storage.set_string("vinyl_speed", format!("{:.1}", self.vinyl_speed));
+        storage.set_string("vinyl_beat", b(self.vinyl_beat));
+        storage.set_string("video_vinyl", b(self.video_vinyl));
+        storage.set_string("ambient_beat", b(self.ambient_beat));
         storage.set_string("accent_controls", b(self.accent_controls));
         storage.set_string("anim_bg", b(self.anim_bg));
         // The drawer comes back the way the app was left, like its width does.

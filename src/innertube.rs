@@ -449,17 +449,36 @@ impl std::error::Error for NoH264 {}
 
 /// The best of `formats` at most `max_height` tall. Of two as tall, the lower frame rate:
 /// a 60 fps video takes twice the decoding, which 720p already can't keep up with.
-fn pick_video(formats: &[Value], max_height: u64) -> Option<VideoStream> {
-    let range = |v: &Value| Some((v["start"].as_str()?.parse().ok()?, v["end"].as_str()?.parse().ok()?));
+pub(crate) fn pick_video_format(formats: &[Value], max_height: u64) -> Option<&Value> {
     formats
         .iter()
         .filter(|f| f["mimeType"].as_str().is_some_and(|m| m.starts_with("video/mp4") && m.contains("avc1")))
         .filter(|f| f["height"].as_u64().is_some_and(|h| h <= max_height))
         .max_by_key(|f| (f["height"].as_u64(), std::cmp::Reverse(f["fps"].as_u64())))
-        .and_then(|f| {
-            let (_, init_end) = range(&f["initRange"])?;
-            Some(VideoStream { url: f["url"].as_str()?.to_owned(), itag: f["itag"].as_u64()? as u32, size: f["contentLength"].as_str().and_then(|n| n.parse().ok()), width: f["width"].as_u64()? as u32, height: f["height"].as_u64()? as u32, init_end, index: range(&f["indexRange"])?, user_agent: UA.to_owned(), hls: None, made_for: None, live: false })
-        })
+}
+
+/// Builds a [`VideoStream`] from a chosen adaptive format and a resolved download URL.
+pub(crate) fn video_from_format(f: &Value, url: String, user_agent: String) -> Option<VideoStream> {
+    let range = |v: &Value| Some((v["start"].as_str()?.parse().ok()?, v["end"].as_str()?.parse().ok()?));
+    let (_, init_end) = range(&f["initRange"])?;
+    Some(VideoStream {
+        url,
+        itag: f["itag"].as_u64()? as u32,
+        size: f["contentLength"].as_str().and_then(|n| n.parse().ok()),
+        width: f["width"].as_u64()? as u32,
+        height: f["height"].as_u64()? as u32,
+        init_end,
+        index: range(&f["indexRange"])?,
+        user_agent,
+        hls: None,
+        made_for: None,
+        live: false,
+    })
+}
+
+fn pick_video(formats: &[Value], max_height: u64) -> Option<VideoStream> {
+    let f = pick_video_format(formats, max_height)?;
+    video_from_format(f, f["url"].as_str()?.to_owned(), UA.to_owned())
 }
 
 pub(crate) fn resolve_hls_playlist(base: &reqwest::Url, media: &str) -> anyhow::Result<HlsPlaylist> {

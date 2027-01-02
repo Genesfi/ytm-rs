@@ -1552,6 +1552,46 @@ pub fn paint_disc(ui: &Ui, center: Pos2, r: f32, song: &Track, angle: f32, tint:
     true
 }
 
+/// Draw a live texture (such as a video frame) rotated inside a circular disc with
+/// center-cropped square UVs so 16:9 / 4:3 frames never stretch.
+pub fn paint_rotated_texture(ui: &Ui, center: Pos2, r: f32, tex: &egui::TextureHandle, angle: f32, tint: Color32) {
+    let size = tex.size_vec2();
+    let uv = if size.x > 0.0 && size.y > 0.0 {
+        let ratio = size.x / size.y;
+        if ratio > 1.0 {
+            let half = 0.5 / ratio;
+            Rect::from_min_max(pos2(0.5 - half, 0.0), pos2(0.5 + half, 1.0))
+        } else {
+            let half = 0.5 * ratio;
+            Rect::from_min_max(pos2(0.0, 0.5 - half), pos2(1.0, 0.5 + half))
+        }
+    } else {
+        Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0))
+    };
+    let (uc, uh, vh) = (uv.center(), uv.width() / 2.0, uv.height() / 2.0);
+    let mut mesh = egui::Mesh::with_texture(tex.id());
+    mesh.vertices.push(egui::epaint::Vertex { pos: center, uv: uc, color: tint });
+    let ppp = ui.ctx().pixels_per_point();
+    let n = ((r * ppp * 0.75) as u32).clamp(96, 480);
+    let feather = 1.0 / ppp;
+    let (inner, outer) = (|i: u32| 1 + 2 * i, |i: u32| 2 + 2 * i);
+    for i in 0..=n {
+        let a = i as f32 / n as f32 * std::f32::consts::TAU;
+        let (s, c) = a.sin_cos();
+        let (sr, cr) = (a - angle).sin_cos();
+        let rim = uc + vec2(cr * uh, sr * vh);
+        mesh.vertices.push(egui::epaint::Vertex { pos: center + vec2(c, s) * (r - feather / 2.0), uv: rim, color: tint });
+        mesh.vertices.push(egui::epaint::Vertex { pos: center + vec2(c, s) * (r + feather / 2.0), uv: rim, color: Color32::TRANSPARENT });
+        if i > 0 {
+            let p = i - 1;
+            mesh.add_triangle(0, inner(p), inner(i));
+            mesh.add_triangle(inner(p), outer(p), inner(i));
+            mesh.add_triangle(outer(p), outer(i), inner(i));
+        }
+    }
+    ui.painter().add(egui::Shape::mesh(mesh));
+}
+
 const CARD_SUBTITLE_OFFSET: f32 = 14.0;
 const CARD_MENU_SIZE: f32 = 30.0;
 const CARD_SUBTITLE_CENTER: f32 = 8.0;
@@ -2236,6 +2276,24 @@ pub fn song_actions(ui: &mut Ui, t: &Track, album: Option<&str>, liked: bool, re
     }
     if menu_action(ui, None, crate::tr!("ui-copy-link")) {
         acts.push(Action::Share(Target::Song(t.clone())));
+    }
+    let first_artist = t.artists.first().map(|a| a.name.as_str()).unwrap_or_default();
+    if !first_artist.is_empty() {
+        if super::blocklist::is_user_artist_blocked_ui(ui.ctx(), first_artist) {
+            if menu_action(ui, Some(icon::BAN), crate::tr!("ui-unblock-artist")) {
+                acts.push(Action::UnblockArtist(first_artist.to_string()));
+            }
+        } else if menu_action(ui, Some(icon::BAN), crate::tr!("ui-block-artist")) {
+            acts.push(Action::BlockArtist(first_artist.to_string()));
+        }
+    }
+    let song_blocked = super::blocklist::active_blocklist(ui.ctx()).is_some_and(|b| b.tracks.iter().any(|tr| tr == &t.id || tr.eq_ignore_ascii_case(&t.title)));
+    if song_blocked {
+        if menu_action(ui, Some(icon::BAN), crate::tr!("ui-unblock-song")) {
+            acts.push(Action::UnblockSong(t.id.clone()));
+        }
+    } else if menu_action(ui, Some(icon::BAN), crate::tr!("ui-block-song")) {
+        acts.push(Action::BlockSong(t.clone()));
     }
     match crate::downloads::file_for(t) {
         Some(path) => {

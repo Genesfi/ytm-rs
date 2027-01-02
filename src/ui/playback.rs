@@ -1267,6 +1267,10 @@ impl App {
         // Noted again once it's playing: one that fails to start has got nowhere.
         self.left_from = None;
         let Some(track) = self.current().cloned() else { return };
+        if let Some(reason) = self.blocklist.is_blocked(&track) {
+            self.skip_blocked(&track, &reason);
+            return;
+        }
         if !self.phone_plays() {
             self.note_list_place(&track.id);
         }
@@ -2257,6 +2261,36 @@ impl App {
         let before = self.generation;
         self.next();
         self.generation != before || (self.resume_at.is_some() && self.waiting())
+    }
+
+    pub(super) fn skip_blocked(&mut self, track: &Track, reason: &super::blocklist::BlockedReason) {
+        if self.blocklist.auto_dislike {
+            self.backend.request(Req::Dislike { video_id: track.id.clone(), skip_generation: None });
+        }
+        let desc = match reason {
+            super::blocklist::BlockedReason::Artist(name) => name.clone(),
+            super::blocklist::BlockedReason::SoulOverAi(name) => format!("{name} (AI)"),
+            super::blocklist::BlockedReason::Song(title) => title.clone(),
+            super::blocklist::BlockedReason::Keyword(kw) => kw.clone(),
+        };
+        self.toast(crate::tr!("status-blocked-skipped", name = desc.as_str()));
+        self.skip_disliked();
+    }
+
+    pub(super) fn drop_blocked_from_queue(&mut self) {
+        let blocklist = &self.blocklist;
+        let mut i = 0;
+        let (cur, mut index) = (self.queue.index, self.queue.index);
+        self.queue.entries.retain(|e| {
+            let is_current = Some(i) == cur;
+            let keep = is_current || blocklist.is_blocked(&e.track).is_none();
+            if !keep && cur.is_some_and(|c| i < c) {
+                index = index.map(|c| c - 1);
+            }
+            i += 1;
+            keep
+        });
+        self.queue.index = index;
     }
 
     pub(super) fn skip_disliked(&mut self) {

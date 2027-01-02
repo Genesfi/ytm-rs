@@ -23,6 +23,7 @@ mod awake;
 mod backdrop;
 mod backend;
 mod bidi;
+mod bridge;
 mod audio_cache;
 mod cache;
 mod canvas;
@@ -68,6 +69,7 @@ mod notify;
 mod occluded;
 mod open;
 mod opus;
+mod potoken;
 mod playlist_export;
 mod preset;
 mod recognize;
@@ -132,7 +134,7 @@ fn main() -> eframe::Result {
     // Child-process modes for the webview windows (see login.rs / turnstile.rs).
     let mut args = std::env::args_os().skip(1);
     if let (Some(flag), Some(dir)) = (args.next(), args.next()) {
-        if flag == login::FLAG || flag == login::SPOTIFY_FLAG || flag == turnstile::FLAG {
+        if flag == login::FLAG || flag == login::SPOTIFY_FLAG || flag == turnstile::FLAG || flag == potoken::FLAG {
             // The parent hands its proxy setting down through the environment.
             proxy::init(std::path::Path::new(""));
             let language = args.next().and_then(|arg| arg.into_string().ok());
@@ -148,6 +150,10 @@ fn main() -> eframe::Result {
         }
         if flag == turnstile::FLAG {
             turnstile::child_main(dir.into());
+            return Ok(());
+        }
+        if flag == potoken::FLAG {
+            potoken::child_main(dir.into());
             return Ok(());
         }
     }
@@ -326,6 +332,7 @@ fn main() -> eframe::Result {
             let (media_tx, media_rx) = unbounded();
             if let Some(h) = hwnd(cc) {
                 appicon::set_hwnd(h);
+                bridge::set_hwnd(h);
                 fullscreen::set_hwnd(h);
                 // Weak: a strong hold kept the window from closing, and eframe ends its loop
                 // only once it has, so Quit from the tray left the process running (#153).

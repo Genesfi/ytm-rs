@@ -276,6 +276,11 @@ fn backdrop(app: &mut App, ui: &mut Ui, rect: Rect, clip: Rect, now: f64, behind
             ctx.request_repaint_after(std::time::Duration::from_millis(33));
         }
     }
+    let beat_zoom = if themed && art && app.ambient_beat && b.mode != BgMode::CoverStatic {
+        update_beat(app, &ctx, now) * 0.04
+    } else {
+        0.0
+    };
     if themed && b.mode == BgMode::CoverFullbleed {
         painter.rect_filled(rect, 0.0, look.solid());
     } else if themed && let Some(bg) = app.bg.as_ref().filter(|_| art) {
@@ -295,7 +300,7 @@ fn backdrop(app: &mut App, ui: &mut Ui, rect: Rect, clip: Rect, now: f64, behind
                 saturation: on_video.and(b.video.saturation).unwrap_or(b.saturation),
                 dim: dim(auto_dim, readable),
                 dim_prev: dim_prev(&dim),
-                scale: b.scale + level.min(0.5) * 0.12,
+                scale: b.scale + level.min(0.5) * 0.12 + beat_zoom,
                 contrast: b.np_contrast,
                 dither: on_video.and(b.video.dither).unwrap_or(b.dither),
                 rotate: 0.0,
@@ -306,6 +311,15 @@ fn backdrop(app: &mut App, ui: &mut Ui, rect: Rect, clip: Rect, now: f64, behind
         painter.rect_filled(rect, 0.0, crate::preset::colour(&look.app.np_solid).unwrap_or(look.solid()));
     } else if themed {
         painter.rect_filled(rect, 0.0, theme::lerp_color(theme::bg(), app.accent_color(), 0.25));
+    }
+    if app.ambient_beat {
+        let beat = update_beat(app, &ctx, now);
+        if (app.playing() && !app.buffering) || beat > 0.003 {
+            let level = if app.playing() && !app.buffering { app.audio.status.level() } else { 0.0 };
+            let radius = rect.width().min(rect.height()) * (0.44 + beat * 0.15 + level * 0.05);
+            let alpha = (0.08 + beat * 0.24 + level * 0.09).min(0.42);
+            paint_radial_glow(&painter, rect.center(), radius, app.accent_color(), alpha);
+        }
     }
     // The look changing, its cover goes and comes with the rest.
     let shows = behind.map_or(1.0, |p| p.vis) * app.np_look_fade;
@@ -624,8 +638,9 @@ fn body(app: &mut App, ui: &mut Ui, now: f64) {
     let wide = content_wide(app, ui.ctx(), content);
     // The cover's side of the view and the panel's, for what goes over the cover.
     let (cover_x, panel_x) = sides(app, content);
-    let video_lyrics = video_mode && look.now_playing.video_lyrics && !app.no_lyrics() && wide;
-    let no_lyrics = app.no_lyrics() || (video_mode && !video_lyrics);
+    let video_as_vinyl = video_mode && app.vinyl_mode && app.video_vinyl;
+    let video_lyrics = video_mode && !video_as_vinyl && (look.now_playing.video_lyrics || !app.no_lyrics()) && !app.no_lyrics() && wide;
+    let no_lyrics = app.no_lyrics() || (video_mode && !video_as_vinyl && !video_lyrics);
     // Whether the title under the cover (or video) can show the quality pill beside the name.
     // Gone only with the panel up, which can stay shut while the next song's lyrics load.
     let title_hidden = app.lyrics_hide_title && app.np_panel() == NpTab::Lyrics && !no_lyrics && (video_mode || panel_motion(app, ui.ctx(), &track.id, no_lyrics, now).p > 0.5);
@@ -1319,7 +1334,8 @@ fn np_content(app: &mut App, ui: &mut Ui, content: Rect, track: &crate::model::T
     let layout = cs.layout_in(app.fullscreen);
     let cover_side = side_in(cs, app.fullscreen);
     app.np_beside_fits = beside_fits(app, ui.ctx(), content);
-    if let Some(video) = video {
+    let video_as_vinyl = video.is_some() && app.vinyl_mode && app.video_vinyl;
+    if let Some(video) = video.filter(|_| !video_as_vinyl) {
         // Lyrics beside the video, with the video keeping the rest of the view.
         let beside_lyrics = video_lyrics && app.np_tab == NpTab::Lyrics;
         let gone = theme::anim_bool(ui.ctx(), "np-title-gone", app.lyrics_hide_title && beside_lyrics, 0.3);
@@ -1337,7 +1353,7 @@ fn np_content(app: &mut App, ui: &mut Ui, content: Rect, track: &crate::model::T
         return;
     }
     // Its glow fades out by itself (`paint_glow`).
-    if let Some((id, player, _)) = app.video.take() {
+    if video.is_none() && let Some((id, player, _)) = app.video.take() {
         // Not the last song's, which nothing here switches back to, nor one still on its way,
         // nor a live stream (its segments roll past and its fetcher doesn't rest).
         let current = app.current().filter(|_| !app.is_live()).filter(|t| t.id == id || app.music_videos.get(&t.id).and_then(Option::as_ref).is_some_and(|m| m.video.id == id));
@@ -2130,7 +2146,14 @@ fn cover_column(app: &mut App, ui: &mut Ui, col: Rect, track: &crate::model::Tra
     if settle_fade < 1.0 {
         ui.multiply_opacity(settle_fade);
     }
-    let round = cs.shape != Shape::Rounded && !fs.plain_shape;
+    let is_vinyl = app.vinyl_mode || (cs.shape == Shape::Record && !fs.plain_shape);
+    let vinyl_pulse = if is_vinyl && app.vinyl_beat { update_beat(app, ui.ctx(), now) } else { 0.0 };
+    let art = if vinyl_pulse > 0.001 {
+        Rect::from_center_size(art.center(), art.size() * (1.0 + vinyl_pulse * 0.058))
+    } else {
+        art
+    };
+    let round = is_vinyl || (cs.shape != Shape::Rounded && !fs.plain_shape);
     let radius = if round { side / 2.0 } else { fs.radius.or(fs.radius_pct.map(|p| p * side)).unwrap_or(cs.radius_pct.map_or(cs.radius, |p| p * side)).clamp(0.0, (side / 2.0).max(0.0)) };
     let top_only = cs.top_only || fs.top_only;
     // Square at the bottom only while there's a title to join.
@@ -2159,30 +2182,21 @@ fn cover_column(app: &mut App, ui: &mut Ui, col: Rect, track: &crate::model::Tra
     let brightness = fs.brightness.unwrap_or(cs.brightness);
     let tint = Color32::from_gray((brightness.clamp(0.1, 1.0) * 255.0) as u8);
     if round {
-        if cs.shape == Shape::Record && (app.playing() || cs.spin_when_paused) {
-            // Real time since the last frame: egui's smoothed estimate makes uneven frames step.
-            let last_id = egui::Id::unique("record-last-frame");
-            let dt = (now - ui.ctx().data(|d| d.get_temp::<f64>(last_id)).unwrap_or(now)).clamp(0.0, 0.1);
-            ui.ctx().data_mut(|d| d.insert_temp(last_id, now));
-            app.record_angle = (app.record_angle + dt * std::f64::consts::TAU / cs.spin_secs.max(4.0) as f64) % std::f64::consts::TAU;
-            // At the usual 30 fps a huge disc's edge visibly steps, and paused nothing would draw it at all.
-            if !app.window_hidden {
-                super::pace::repaint_after(ui.ctx(), std::time::Duration::from_millis(16));
-            }
-        }
-        let angle = if cs.shape == Shape::Record { app.record_angle as f32 } else { 0.0 };
-        super::cover_fade::show(ui, "np", track, |ui, t| widgets::paint_disc(ui, art.center(), side / 2.0, t, angle, tint, px));
-        if cs.shape == Shape::Record && cs.record_details {
-            // Vinyl: faint grooves and a spindle hole.
-            let p = ui.painter();
-            for i in 1..6 {
-                p.circle_stroke(art.center(), side / 2.0 * (0.42 + i as f32 * 0.1), egui::Stroke::new(1.0, theme::shade(0.18)));
-            }
-            p.circle_filled(art.center(), side * 0.09, theme::shade(0.35));
-            p.circle_filled(art.center(), side * 0.022, Color32::from_rgb(10, 10, 12));
+        let angle = if is_vinyl {
+            tick_vinyl_angle(app, ui.ctx(), now, cs.spin_secs, cs.spin_when_paused)
+        } else {
+            0.0
+        };
+        let disc_r = art.width() / 2.0;
+        let video_tex = app.shown_video().filter(|_| is_vinyl && app.video_vinyl).cloned().and_then(|v| video_frame(app, ui.ctx(), &v));
+        if is_vinyl && (app.vinyl_mode || cs.record_details) {
+            let halo = (app.vinyl_beat && ((app.playing() && !app.buffering) || vinyl_pulse > 0.002)).then_some((app.accent_color(), vinyl_pulse));
+            paint_vinyl_disc(ui, art.center(), disc_r, track, video_tex.as_ref(), angle, tint, px, 0.964, halo, false);
             if app.np_look_shown == np_controls::Look::Record {
-                np_controls::record_light(ui, art.center(), art.width() / 2.0);
+                np_controls::record_light(ui, art.center(), disc_r);
             }
+        } else {
+            super::cover_fade::show(ui, "np", track, |ui, t| widgets::paint_disc(ui, art.center(), side / 2.0, t, angle, tint, px));
         }
     } else {
         super::cover_fade::show(ui, "np", track, |ui, t| if top_only && gone < 0.999 { widgets::paint_cover_corners(ui, art, t, cr, px) } else { widgets::paint_song_cover_shown(ui, art, t, radius, px) });
@@ -2898,7 +2912,8 @@ fn video_line_pill(app: &App, ui: &Ui, picture: Rect) {
     let Some(lyrics) = app.lyric_prefs.choose(id, set).and_then(|p| set.get(p)) else { return };
     // As the lyrics panel has it: what's audible, on the listener's timing.
     let pos = app.audio.status.position_smooth().as_secs_f64() - app.audio.status.lyric_latency().as_secs_f64();
-    let t = ((pos - app.lyric_prefs.offset(id, lyrics.provider, lyrics.sync == Sync::Word)) * 1000.0) as i32;
+    let v_off = app.video_offset() as f64 / 1000.0;
+    let t = (((pos - v_off) - app.lyric_prefs.offset(id, lyrics.provider, lyrics.sync == Sync::Word)) * 1000.0) as i32;
     let pill = |size: Vec2| {
         let r = Rect::from_center_size(pos2(picture.center().x, picture.bottom() - 34.0), size + vec2(24.0, 12.0));
         if let Some(look) = app.np_look().app.glass.resume {
@@ -3332,7 +3347,8 @@ fn synced(app: &mut App, ui: &mut Ui, rect: Rect, id: &str, lyrics: &Lyrics, now
     // Audible position: the device plays what the player hands it a buffer later.
     let pos = app.audio.status.position_smooth().as_secs_f64() - app.audio.status.lyric_latency().as_secs_f64();
     let pos = app.lyric_clock.tick(pos, playing, now, app.audio.status.speed() as f64);
-    let t = pos - app.lyric_prefs.offset(id, lyrics.provider, lyrics.sync == Sync::Word);
+    let v_off = app.video_offset() as f64 / 1000.0;
+    let t = (pos - v_off) - app.lyric_prefs.offset(id, lyrics.provider, lyrics.sync == Sync::Word);
     let translate = app.show_trans && !left_untranslated(&app.lyric_prefs, app.lyrics_extras.as_ref(), id, lyrics);
     let (roman, trans) = decorations(app.romanize_lyrics(lyrics), translate, app.lyric_prefs.target_for(lyrics.language.as_deref()), app.lyrics_extras.as_ref(), id, lyrics);
     let key = {
@@ -3362,7 +3378,7 @@ fn synced(app: &mut App, ui: &mut Ui, rect: Rect, id: &str, lyrics: &Lyrics, now
     copied_toast(app, out.copied);
     if let Some(s) = out.seek {
         // The line's time on the player's clock: `t` above, the other way round.
-        let at = s + app.lyric_prefs.offset(id, lyrics.provider, lyrics.sync == Sync::Word) + app.audio.status.lyric_latency().as_secs_f64();
+        let at = s + v_off + app.lyric_prefs.offset(id, lyrics.provider, lyrics.sync == Sync::Word) + app.audio.status.lyric_latency().as_secs_f64();
         app.actions.push(Action::Seek(at.max(0.0) as f32));
     }
     if out.animating && !app.window_hidden {
@@ -3543,6 +3559,9 @@ fn options_menu(app: &mut App, ui: &mut Ui, track: &crate::model::Track, lyrics:
             menu_divider(ui);
         }
         if app.shown_video().is_some() {
+            if app.vinyl_mode {
+                switch_row(ui, crate::tr!("settings-vinyl-video"), &mut app.video_vinyl);
+            }
             quality_rows(app, ui);
             menu_divider(ui);
         }
@@ -3637,15 +3656,33 @@ fn lyric_options(app: &mut App, ui: &mut Ui) {
             ui.painter().text(pos2(row.left() + 12.0, row.center().y), egui::Align2::LEFT_CENTER, crate::tr!("player-timing"), theme::regular(14.0), theme::text());
             let mut sub = ui.new_child(egui::UiBuilder::new().max_rect(row.shrink2(vec2(8.0, 0.0))).layout(egui::Layout::right_to_left(egui::Align::Center)));
             sub.spacing_mut().item_spacing.x = 2.0;
-            if mini_icon(&mut sub, icon::CHEVRON_RIGHT, crate::tr!("player-lyrics-later"), true).clicked() {
-                app.lyric_prefs.set_song_offset(&id, shown, off + 0.1);
+            let step = if sub.input(|i| i.modifiers.shift) {
+                1.0
+            } else if sub.input(|i| i.modifiers.ctrl || i.modifiers.command) {
+                5.0
+            } else {
+                0.1
+            };
+            if mini_icon(&mut sub, icon::CHEVRON_RIGHT, &format!("{}: +{step:.1}s", crate::tr!("player-lyrics-later")), true).clicked() {
+                app.lyric_prefs.set_song_offset(&id, shown, off + step);
             }
-            let label = format!("{off:+.1}s").replace("+0.0", "0.0");
-            if mini_text(&mut sub, &label, false, crate::tr!("player-timing-reset")).double_clicked() {
+            let mut val = off as f64;
+            let dv = egui::DragValue::new(&mut val)
+                .speed(0.1)
+                .range(-300.0..=300.0)
+                .custom_formatter(|n, _| if n.abs() < 0.05 { "0.0s".to_owned() } else { format!("{n:+.1}s") })
+                .custom_parser(|s| {
+                    let clean = s.trim().trim_end_matches('s').trim();
+                    clean.parse::<f64>().ok()
+                });
+            if sub.add(dv).on_hover_text(crate::tr!("player-timing-reset")).changed() {
+                app.lyric_prefs.set_song_offset(&id, shown, val as f32);
+            }
+            if mini_icon(&mut sub, icon::CHEVRON_LEFT, &format!("{}: -{step:.1}s", crate::tr!("player-lyrics-earlier")), true).clicked() {
+                app.lyric_prefs.set_song_offset(&id, shown, off - step);
+            }
+            if off.abs() > 0.05 && mini_text(&mut sub, "0s", false, crate::tr!("player-timing-reset")).clicked() {
                 app.lyric_prefs.set_song_offset(&id, shown, 0.0);
-            }
-            if mini_icon(&mut sub, icon::CHEVRON_LEFT, crate::tr!("player-lyrics-earlier"), true).clicked() {
-                app.lyric_prefs.set_song_offset(&id, shown, off - 0.1);
             }
             if let Some(p) = pick.filter(|p| *p != shown) {
                 app.lyric_prefs.pick(&id, set, p);
@@ -3804,6 +3841,191 @@ fn mini_text(ui: &mut Ui, text: &str, on: bool, tip: &str) -> egui::Response {
     let color = if on { gold } else { theme::with_alpha(Color32::WHITE, 0.6 + 0.35 * h) };
     ui.painter().galley_with_override_text_color(rect.center() - g.size() / 2.0, g, color);
     resp
+}
+
+/// Smooth per-frame bass-kick pulse (0..1) shared by Vinyl beat and Ambient beat.
+pub(super) fn update_beat(app: &mut App, ctx: &egui::Context, now: f64) -> f32 {
+    let want = app.ambient_beat || (app.vinyl_beat && app.vinyl_mode);
+    let dt = (now - app.beat_last_frame).clamp(0.0, 0.1) as f32;
+    app.beat_last_frame = now;
+    let raw = if want && app.playing() && !app.buffering { app.audio.status.beat() } else { 0.0 };
+    let tau = if raw > app.beat_smooth { 0.022 } else { 0.14 };
+    let k = 1.0 - (-dt / tau).exp();
+    app.beat_smooth += (raw - app.beat_smooth) * k;
+    if app.beat_smooth < 0.001 && raw == 0.0 {
+        app.beat_smooth = 0.0;
+    }
+    if !app.window_hidden && ((want && app.playing() && !app.buffering) || app.beat_smooth > 0.002) {
+        super::pace::repaint_after(ctx, std::time::Duration::from_millis(12));
+    }
+    app.beat_smooth
+}
+
+/// Advances the shared vinyl rotation angle smoothly and returns the current angle in radians.
+pub(super) fn tick_vinyl_angle(app: &mut App, ctx: &egui::Context, now: f64, spin_secs_fallback: f32, spin_when_paused: bool) -> f32 {
+    let last_id = egui::Id::unique("record-last-frame");
+    let should_spin = (!app.vinyl_mode || app.vinyl_rotate) && (app.playing() || spin_when_paused);
+    if should_spin {
+        let dt = (now - ctx.data(|d| d.get_temp::<f64>(last_id)).unwrap_or(now)).clamp(0.0, 0.1);
+        ctx.data_mut(|d| d.insert_temp(last_id, now));
+        let spin_secs = if app.vinyl_mode { app.vinyl_speed.clamp(1.8, 45.0) } else { spin_secs_fallback.max(4.0) };
+        app.record_angle = (app.record_angle + dt * std::f64::consts::TAU / spin_secs as f64) % std::f64::consts::TAU;
+        if !app.window_hidden {
+            super::pace::repaint_after(ctx, std::time::Duration::from_millis(8));
+        }
+    } else {
+        ctx.data_mut(|d| d.insert_temp(last_id, now));
+    }
+    app.record_angle as f32
+}
+
+/// Smooth soft-edged radial glow mesh (no banding, works identically on OpenGL and wgpu).
+pub(super) fn paint_radial_glow(painter: &egui::Painter, center: egui::Pos2, radius: f32, color: Color32, center_alpha: f32) {
+    if radius <= 1.0 || center_alpha <= 0.001 {
+        return;
+    }
+    const STEPS: usize = 48;
+    const RINGS: [(f32, f32); 5] = [(0.0, 1.0), (0.28, 0.70), (0.54, 0.34), (0.78, 0.10), (1.0, 0.0)];
+    let base = theme::with_alpha(color, center_alpha);
+    let mut m = egui::Mesh::default();
+    for &(r_frac, a_frac) in &RINGS {
+        for i in 0..STEPS {
+            let (sin, cos) = (i as f32 / STEPS as f32 * std::f32::consts::TAU).sin_cos();
+            m.colored_vertex(center + vec2(cos, sin) * (radius * r_frac), base.gamma_multiply(a_frac));
+        }
+    }
+    let at = |ring: usize, i: usize| (ring * STEPS + i % STEPS) as u32;
+    for ring in 0..RINGS.len() - 1 {
+        for i in 0..STEPS {
+            m.add_triangle(at(ring, i), at(ring, i + 1), at(ring + 1, i));
+            m.add_triangle(at(ring, i + 1), at(ring + 1, i + 1), at(ring + 1, i));
+        }
+    }
+    painter.add(m);
+}
+
+/// Paints a spinning vinyl disc (wrapping either a live video texture or cover art) with a dark
+/// vinyl rim, frosted metallic silver center spindle, optional beat accent halo, and optional shadow.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn paint_vinyl_disc(
+    ui: &mut Ui,
+    center: egui::Pos2,
+    disc_r: f32,
+    track: &crate::model::Track,
+    video_tex: Option<&egui::TextureHandle>,
+    angle: f32,
+    tint: Color32,
+    px: u32,
+    rim_ratio: f32,
+    accent_halo: Option<(Color32, f32)>,
+    drop_shadow: bool,
+) {
+    if disc_r <= 2.0 {
+        return;
+    }
+    if drop_shadow {
+        widgets::disc_shadow(ui, center + vec2(0.0, (disc_r * 0.06).min(6.0)), disc_r, (disc_r * 0.36).clamp(8.0, 28.0), 0.55);
+    }
+    if let Some((accent, pulse)) = accent_halo {
+        let halo_r = disc_r * (1.18 + pulse * 0.22);
+        let halo_a = (0.08 + pulse * 0.36).min(0.46);
+        paint_radial_glow(ui.painter(), center, halo_r, accent, halo_a);
+    }
+    let p = ui.painter();
+    p.circle_filled(center, disc_r, Color32::from_rgb(14, 14, 18));
+    let outer_w = (disc_r * 0.03).clamp(0.8, 1.6);
+    p.circle_stroke(center, (disc_r - outer_w * 0.5).max(1.0), egui::Stroke::new(outer_w, Color32::from_rgba_unmultiplied(46, 46, 58, 255)));
+    if rim_ratio <= 0.93 && disc_r >= 24.0 {
+        p.circle_stroke(center, disc_r * 0.962, egui::Stroke::new(0.9, Color32::from_rgba_unmultiplied(255, 255, 255, 24)));
+        p.circle_stroke(center, disc_r * 0.935, egui::Stroke::new(0.7, Color32::from_rgba_unmultiplied(255, 255, 255, 14)));
+    } else {
+        p.circle_stroke(center, disc_r * 0.984, egui::Stroke::new(0.8, Color32::from_rgba_unmultiplied(255, 255, 255, 22)));
+    }
+    let art_r = disc_r * rim_ratio;
+    match video_tex {
+        Some(tex) => widgets::paint_rotated_texture(ui, center, art_r, tex, angle, tint),
+        None => {
+            widgets::paint_disc(ui, center, art_r, track, angle, tint, px);
+        }
+    }
+    let p = ui.painter();
+    p.circle_stroke(center, art_r, egui::Stroke::new(1.0, Color32::from_rgba_unmultiplied(0, 0, 0, 95)));
+    p.circle_filled(center, disc_r * 0.186, Color32::from_rgba_unmultiplied(0, 0, 0, 68));
+    p.circle_filled(center, disc_r * 0.172, Color32::from_rgba_unmultiplied(232, 235, 242, 236));
+    if disc_r >= 24.0 {
+        p.circle_stroke(center, disc_r * 0.140, egui::Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 92)));
+        p.circle_stroke(center, disc_r * 0.172, egui::Stroke::new((disc_r * 0.018).clamp(0.8, 1.4), Color32::from_rgba_unmultiplied(255, 255, 255, 215)));
+    }
+    p.circle_filled(center, (disc_r * 0.048).max(1.6), Color32::from_rgb(10, 10, 14));
+    if disc_r >= 24.0 {
+        p.circle_stroke(center, disc_r * 0.048, egui::Stroke::new(0.9, Color32::from_rgba_unmultiplied(255, 255, 255, 55)));
+    }
+}
+
+/// Floating mini spinning vinyl disc in the bottom-right corner above the player bar when Vinyl
+/// mode is enabled and Now Playing is closed (browsing Home, Explore, Library, etc.).
+pub fn floating_mini_vinyl(app: &mut App, ctx: &egui::Context, screen: Rect, queue_w: f32, np_anim: f32, now: f64) {
+    if !app.vinyl_mode || app.fullscreen || np_anim >= 0.98 {
+        return;
+    }
+    let Some(track) = app.current().cloned() else { return };
+    let vis = (1.0 - np_anim * 1.35).clamp(0.0, 1.0);
+    if vis <= 0.01 {
+        return;
+    }
+    let base_r = if screen.width() >= 760.0 && screen.height() >= 520.0 {
+        68.0
+    } else {
+        (screen.width().min(screen.height()) * 0.115).clamp(44.0, 64.0)
+    };
+    let bar_top = screen.bottom() - app.bar_height();
+    let right_edge = screen.right() - queue_w;
+    let center = pos2(right_edge - 22.0 - base_r, bar_top - 18.0 - base_r);
+    if center.x - base_r < screen.left() + 60.0 || center.y - base_r < screen.top() + 56.0 {
+        return;
+    }
+    let beat = update_beat(app, ctx, now);
+    let pulse = if app.vinyl_beat { beat } else { 0.0 };
+    let angle = tick_vinyl_angle(app, ctx, now, 22.0, false);
+    let on_circle = vis > 0.75 && ctx.input(|i| i.pointer.hover_pos()).is_some_and(|p| p.distance(center) <= base_r * 1.06);
+    let hover_id = egui::Id::unique("home-mini-vinyl-hover");
+    let was_hovered = ctx.data(|d| d.get_temp::<bool>(hover_id)).unwrap_or(false);
+    let h = theme::anim_bool(ctx, hover_id.with("a"), on_circle && was_hovered, 0.14);
+    let disc_r = base_r * (0.85 + 0.15 * vis) * (1.0 + h * 0.045 + pulse * 0.055);
+    let hit_rect = Rect::from_center_size(center, Vec2::splat(base_r * 2.0));
+    let halo = (app.vinyl_beat && ((app.playing() && !app.buffering) || pulse > 0.002)).then_some((app.accent_color(), pulse));
+    let px = (base_r * 2.0 * ctx.pixels_per_point()).ceil() as u32;
+
+    egui::Area::new(egui::Id::unique("home-floating-vinyl"))
+        .order(egui::Order::Middle)
+        .fixed_pos(hit_rect.min)
+        .interactable(on_circle)
+        .show(ctx, |ui| {
+            ui.set_clip_rect(screen);
+            ui.multiply_opacity(vis);
+            let (_, resp) = ui.allocate_exact_size(hit_rect.size(), Sense::click());
+            let hovered = on_circle && resp.hovered();
+            ctx.data_mut(|d| d.insert_temp(hover_id, hovered));
+            let resp = named(resp, crate::tr!("ui-now-playing"));
+            let resp = if hovered {
+                resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(crate::tr!("ui-now-playing"))
+            } else {
+                resp
+            };
+            paint_vinyl_disc(ui, center, disc_r, &track, None, angle, Color32::WHITE, px, 0.905, halo, true);
+            if h > 0.01 {
+                let p = ui.painter();
+                p.circle_filled(center, disc_r * 0.905, theme::shade(0.28 * h));
+                p.circle_filled(center, 18.0, theme::shade(0.58 * h));
+                widgets::icon_at(ui, center, icon::CHEVRON_UP, 18.0, Color32::WHITE.gamma_multiply(h));
+            }
+            if hovered && resp.clicked() {
+                app.actions.push(Action::OpenNowPlaying(true));
+            } else if hovered && resp.secondary_clicked() {
+                app.actions.push(Action::TogglePlay);
+            }
+        });
 }
 
 #[cfg(test)]
