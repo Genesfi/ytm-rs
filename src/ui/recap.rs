@@ -73,6 +73,11 @@ impl Recap {
         self.story = None;
         self.studio = false;
     }
+
+    /// Re-read the listening history after imported rows changed account.
+    pub(super) fn reload(&mut self) {
+        self.loader.forget();
+    }
 }
 
 /// The lead cover's color.

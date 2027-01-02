@@ -244,6 +244,8 @@ enum Msg {
     Drop,
     /// Plays from another device (Aeri Link), to go in unless they're here already.
     Merge(Vec<Play>),
+    /// Attribute imported legacy `listens.jsonl` plays with `account = NULL` to this account.
+    AssignLegacyAccount(String),
     Clear,
     Export(PathBuf),
     Quit,
@@ -252,6 +254,7 @@ enum Msg {
 /// What the writer reports back, for the UI to show.
 pub enum Note {
     Cleared,
+    LegacyAssigned,
     Exported(usize),
     Failed(String),
 }
@@ -279,6 +282,8 @@ pub struct History {
     on: bool,
     /// Counts up whenever the plays in the history change: Aeri Link looks for what did.
     changes: Arc<AtomicU64>,
+    /// Account to which legacy `listens.jsonl` plays have already been attributed this run.
+    legacy_account: Option<String>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -295,7 +300,7 @@ impl History {
             .spawn(move || run(&dir, &writer_status, &rx, &note_tx, &writer_changes, &wake))
             .inspect_err(|e| log::warn!("history: couldn't start its thread: {e}"))
             .ok();
-        Self { tx, notes, status, open: None, on, changes, thread }
+        Self { tx, notes, status, open: None, on, changes, legacy_account: None, thread }
     }
 
     /// Which change of the plays in the history this is: another one whenever they change.
@@ -309,6 +314,16 @@ impl History {
         if self.on {
             let _ = self.tx.send(Msg::Merge(plays));
         }
+    }
+
+    /// Attributes imported legacy `listens.jsonl` plays (`account IS NULL`) to the signed-in
+    /// account once per account per run so Recap's "This account" scope includes them.
+    pub fn assign_legacy_account(&mut self, account: String) {
+        if !self.on || self.legacy_account.as_deref() == Some(account.as_str()) {
+            return;
+        }
+        self.legacy_account = Some(account.clone());
+        let _ = self.tx.send(Msg::AssignLegacyAccount(account));
     }
 
     /// Whether plays are recorded.
@@ -567,6 +582,15 @@ fn run(dir: &Path, status: &AudioStatus, rx: &Receiver<Msg>, notes: &Sender<Note
                     Err(e) => log::warn!("history: couldn't take in plays from another device: {e:#}"),
                 }
             }
+            Msg::AssignLegacyAccount(account) => match assign_legacy_account(&mut db, dir, &account) {
+                Ok(0) => {}
+                Ok(n) => {
+                    log::info!("history: attributed {n} legacy plays to current account");
+                    changed();
+                    let _ = notes.send(Note::LegacyAssigned);
+                }
+                Err(e) => log::warn!("history: couldn't attribute legacy plays: {e:#}"),
+            },
             Msg::Clear => {
                 row = None;
                 let _ = notes.send(match clear(&db, dir) {
@@ -866,6 +890,7 @@ fn merge(db: &mut Connection, plays: &[Play]) -> anyhow::Result<usize> {
 }
 
 const LEGACY_IMPORT_STATE: &str = "legacy_history_imported.json";
+const LEGACY_CONTEXT: &str = "legacy";
 
 /// Candidate locations of the fork's legacy `listens.jsonl` history file.
 fn legacy_listens_paths(dir: &Path) -> Vec<PathBuf> {
@@ -956,7 +981,7 @@ fn legacy_play_from_json(v: &Value, utc_offset_min: i64) -> Option<Play> {
         heard_ms,
         ended: ended.to_owned(),
         ended_ms: Some(started_ms.saturating_add(heard_ms)),
-        context: None,
+        context: Some((LEGACY_CONTEXT.to_owned(), None)),
         account: None,
     })
 }
@@ -1030,6 +1055,53 @@ fn import_legacy_jsonl_paths(db: &mut Connection, dir: &Path, paths: &[PathBuf])
     }
 
     Ok(imported_total)
+}
+
+/// Attribute imported legacy `listens.jsonl` plays (`account IS NULL`) to `account`.
+/// Handles both newly tagged `context = 'legacy'` rows and rows already imported by earlier
+/// builds with `context IS NULL` by matching `(song_id, started_ms)` from the legacy files
+/// (read-only), leaving unrelated signed-out plays untouched.
+fn assign_legacy_account(db: &mut Connection, dir: &Path, account: &str) -> anyhow::Result<usize> {
+    assign_legacy_account_paths(db, &legacy_listens_paths(dir), account)
+}
+
+fn assign_legacy_account_paths(db: &mut Connection, paths: &[PathBuf], account: &str) -> anyhow::Result<usize> {
+    use std::io::{BufRead, BufReader};
+
+    let tx = db.transaction()?;
+    let mut updated = tx.execute(
+        "UPDATE plays SET account = ?1 WHERE account IS NULL AND context = ?2",
+        params![account, LEGACY_CONTEXT],
+    )?;
+
+    let has_untagged: bool = tx
+        .query_row("SELECT 1 FROM plays WHERE account IS NULL AND context IS NULL LIMIT 1", [], |_| Ok(()))
+        .optional()?
+        .is_some();
+    if has_untagged {
+        let mut stmt = tx.prepare(
+            "UPDATE plays SET account = ?1, context = ?2 WHERE account IS NULL AND context IS NULL AND song_id = ?3 AND started_ms = ?4",
+        )?;
+        for path in paths {
+            let Ok(file) = std::fs::File::open(path) else { continue };
+            for line in BufReader::new(file).lines().map_while(Result::ok) {
+                let trimmed = line.trim();
+                if !trimmed.starts_with('{') {
+                    continue;
+                }
+                let Ok(v) = serde_json::from_str::<Value>(trimmed) else { continue };
+                let Some(raw_id) = v.get("id").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty() && s.len() <= 200) else {
+                    continue;
+                };
+                let Some(at_sec) = v.get("at").and_then(Value::as_u64) else { continue };
+                let started_ms = at_sec.saturating_mul(1000);
+                updated += stmt.execute(params![account, LEGACY_CONTEXT, raw_id, started_ms as i64])?;
+            }
+        }
+    }
+
+    tx.commit()?;
+    Ok(updated)
 }
 
 /// The songs with these ids that the history knows. None of them if there's no history.
@@ -1802,6 +1874,43 @@ mod tests {
         writeln!(f, r#"","artist":"Artist C","at":1700000600,"sec":60,"len":180}}"#).unwrap();
         assert_eq!(import_legacy_jsonl_paths(&mut db, &dir, std::slice::from_ref(&jsonl)).unwrap(), 1);
         assert_eq!(plays(&db), vec![("partialLine".into(), 60 * 1000, "stopped".into())]);
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_account_backfill_tags_and_preserves_signed_out_plays() {
+        let dir = temp_dir();
+        let jsonl = dir.join("listens.jsonl");
+        let lines = concat!(
+            r#"{"id":"legacyTagged","title":"Tagged","artist":"Artist A","at":1700001000,"sec":120,"len":180}"#, "\n",
+            r#"{"id":"legacyOld9286","title":"Old Build","artist":"Artist B","at":1700002000,"sec":150,"len":180}"#, "\n",
+        );
+        std::fs::write(&jsonl, lines).unwrap();
+
+        let mut db = open(&dir).unwrap();
+        assert_eq!(import_legacy_jsonl_paths(&mut db, &dir, std::slice::from_ref(&jsonl)).unwrap(), 2);
+        // Simulate a row imported by 9286c60 (account = NULL, context = NULL).
+        db.execute("UPDATE plays SET context = NULL WHERE song_id = 'legacyOld9286'", []).unwrap();
+        // Add an unrelated signed-out Aeri play that must NOT be reassigned.
+        let other = begin(&mut db, &song("signedOutPlay"), None, None, 1700003000 * 1000).unwrap();
+        finish(&db, other, 90_000, End::Done).unwrap();
+
+        // First run assigns both legacy plays (tagged + untagged) and leaves signedOutPlay NULL.
+        assert_eq!(assign_legacy_account_paths(&mut db, std::slice::from_ref(&jsonl), "acct1").unwrap(), 2);
+        let row = |db: &Connection, id: &str| -> (Option<String>, Option<String>) {
+            db.query_row("SELECT account, context FROM plays WHERE song_id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?))).unwrap()
+        };
+        assert_eq!(row(&db, "legacyTagged"), (Some("acct1".into()), Some(LEGACY_CONTEXT.into())));
+        assert_eq!(row(&db, "legacyOld9286"), (Some("acct1".into()), Some(LEGACY_CONTEXT.into())));
+        assert_eq!(row(&db, "signedOutPlay"), (None, None));
+
+        // Second run is a no-op.
+        assert_eq!(assign_legacy_account_paths(&mut db, std::slice::from_ref(&jsonl), "acct1").unwrap(), 0);
+        // Different account won't steal already-assigned legacy plays.
+        assert_eq!(assign_legacy_account_paths(&mut db, std::slice::from_ref(&jsonl), "acct2").unwrap(), 0);
+        assert_eq!(row(&db, "legacyTagged").0, Some("acct1".into()));
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);

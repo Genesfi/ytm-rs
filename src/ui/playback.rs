@@ -1862,6 +1862,9 @@ impl App {
     /// video turned out to play as, and what it has to say is shown.
     pub(super) fn sync_history(&mut self, ctx: &egui::Context) {
         self.name_kept_song();
+        if let Some(account) = self.backend.history_account() {
+            self.listening.assign_legacy_account(account);
+        }
         let note = self.listening.frame(self.generation);
         // What actually plays: the song version standing in for a music video, or the video
         // itself again after the switch back (its own length goes with it). Only once what
@@ -1877,6 +1880,9 @@ impl App {
             Some(crate::history::Note::Cleared) => {
                 self.recap.forget();
                 self.toast(crate::tr!("settings-history-cleared"));
+            }
+            Some(crate::history::Note::LegacyAssigned) => {
+                self.recap.reload();
             }
             Some(crate::history::Note::Exported(n)) => self.toast(crate::tr!("settings-history-exported", count = n)),
             Some(crate::history::Note::Failed(e)) => self.toast(e),
