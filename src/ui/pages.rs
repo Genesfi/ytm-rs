@@ -833,12 +833,16 @@ fn home(app: &mut App, ui: &mut Ui, now: f64) {
             }
         });
     }
+    let widescreen = app.home_videos && app.home_video_widescreen;
+    let mood_selected = app.home.as_ref().is_some_and(|h| h.chips.iter().any(|c| c.selected));
+    if !mood_selected {
+        played_lately_shelf(app, ui, widescreen);
+    }
     // A refresh keeps showing the current feed; the skeleton is only for an empty one.
     if app.home.as_ref().is_none_or(|h| app.home_loading && h.shelves.is_empty()) {
         placeholder(app, ui, now, 3, CARD);
         return;
     }
-    let widescreen = app.home_videos && app.home_video_widescreen;
     let rows = Rows::new(app, now);
     let Some(h) = &app.home else { return };
     if h.shelves.is_empty() {
@@ -929,6 +933,43 @@ fn draw_card_row(ui: &mut Ui, liked: &HashSet<String>, acts: &mut Vec<Action>, g
         let is_liked = matches!(&c.target, Target::Song(t) if liked.contains(&t.id));
         arrive::item(ui, g, 1 + i, 16.0, |ui| card_sized(ui, c, vec2(w, CARD), w > CARD, is_liked, None, acts));
     }
+}
+
+/// Real-time "Played lately" shelf at the top of Home: shows the currently playing song
+/// immediately plus unique recent songs from `history.db` (including imported legacy plays),
+/// with a manual reload button beside the scroll arrows.
+fn played_lately_shelf(app: &mut App, ui: &mut Ui, widescreen: bool) {
+    let cards = app.played_lately_cards(20);
+    if cards.is_empty() {
+        return;
+    }
+    let look = &crate::preset::active().app;
+    let title = tr!("home-played-lately");
+    let (mut left, mut right, mut reload) = (false, false, false);
+    ui.add_space(22.0);
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(title)
+                .font(theme::weighted(look.heading_weight, look.heading_px))
+                .extra_letter_spacing(look.heading_tracking_em * look.heading_px)
+                .color(theme::text()),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let turn = crate::preset::active().app.controls.arrow_hover;
+            right = widgets::icon_button_turning(ui, icon::CHEVRON_RIGHT, 18.0, &tr!("ui-scroll-right", title = title), false, turn).clicked();
+            left = widgets::icon_button_turning(ui, icon::CHEVRON_LEFT, 18.0, &tr!("ui-scroll-left", title = title), false, turn).clicked();
+            let tip = tr!("home-played-lately-reload");
+            reload = super::shell::refresh_button_with(ui, 15.0, tip, tip).clicked();
+        });
+    });
+    ui.add_space(12.0);
+    if reload {
+        app.reload_recent_plays();
+    }
+    let nudge = right as i32 - left as i32;
+    let row: Vec<(usize, &Card, f32)> = cards.iter().enumerate().map(|(i, c)| (i, c, card_width(c, widescreen))).collect();
+    let widths: Vec<f32> = row.iter().map(|(_, _, w)| *w).collect();
+    h_scroll_widths(ui, "home-played-lately", nudge, &widths, 18.0, |ui| draw_card_row(ui, &app.liked, &mut app.actions, None, &row));
 }
 
 /// Cards scrolling sideways under a shelf's title. When `widescreen` is true, video

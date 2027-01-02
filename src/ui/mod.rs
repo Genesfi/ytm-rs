@@ -917,6 +917,8 @@ pub struct App {
     play_counts_at: Option<u64>,
     /// The plays the Most played sort goes by, read off the UI thread.
     play_counts: playback::PlayCounts,
+    /// Most recently played unique songs for Home's realtime "Played lately" shelf.
+    recent_plays: playback::RecentPlays,
     account_name: Option<String>,
     account_avatar: Option<String>,
     /// The signed-in account's channels and which one is used, once Settings asked.
@@ -1899,6 +1901,7 @@ impl App {
             find: Default::default(),
             play_counts_at: None,
             play_counts: Default::default(),
+            recent_plays: Default::default(),
             account_name: None,
             account_avatar: None,
             channels: None,

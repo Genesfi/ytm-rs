@@ -1201,6 +1201,60 @@ pub fn play_counts(dir: &Path) -> anyhow::Result<HashMap<String, u32>> {
     Ok(by_song)
 }
 
+/// The most recently played unique songs on this computer, newest first, for Home's
+/// "Played lately" shelf. Includes all accounts (and imported legacy listens) so it works
+/// signed out too.
+pub fn recent_songs(dir: &Path, limit: usize) -> anyhow::Result<Vec<crate::model::Track>> {
+    use crate::model::{Link, Thumb, Track, sized};
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let Some(db) = open_read(dir)? else { return Ok(Vec::new()) };
+    let mut q = db.prepare(
+        "SELECT s.id, s.title, s.album_id, s.album, s.length_ms, s.art
+         FROM plays p
+         JOIN songs s ON s.id = p.song_id
+         WHERE s.title != ''
+         GROUP BY p.song_id
+         ORDER BY max(p.started_ms) DESC
+         LIMIT ?1",
+    )?;
+    let mut artists = db.prepare("SELECT artist_id, name FROM song_artists WHERE song_id = ?1 ORDER BY pos")?;
+    let mut rows = q.query([limit as i64])?;
+    let mut out = Vec::new();
+    while let Some(r) = rows.next()? {
+        let id: String = r.get(0)?;
+        let title: String = r.get(1)?;
+        let (album_id, album): (Option<String>, Option<String>) = (r.get(2)?, r.get(3)?);
+        let length_ms: Option<i64> = r.get(4)?;
+        let art: Option<String> = r.get(5)?;
+        let is_yt_video = art.as_deref().is_some_and(|u| u.contains("i.ytimg.com"));
+        let thumbs = match art.filter(|u| !u.is_empty()) {
+            Some(url) => vec![Thumb {
+                url: sized(&url, 544),
+                width: if is_yt_video { 480 } else { 544 },
+                height: if is_yt_video { 360 } else { 544 },
+            }],
+            None => vec![Thumb { url: format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg"), width: 480, height: 360 }],
+        };
+        let artists = artists
+            .query_map([&id], |a| Ok(Link { id: a.get(0)?, name: a.get(1)? }))?
+            .collect::<Result<_, _>>()?;
+        out.push(Track {
+            id,
+            title,
+            artists,
+            album: album.map(|name| Link { id: album_id, name }),
+            duration: length_ms.filter(|l| *l > 0).map(|l| (l / 1000) as u32),
+            thumbs,
+            music_video: is_yt_video,
+            video: is_yt_video,
+            ..Track::default()
+        });
+    }
+    Ok(out)
+}
+
 fn clear(db: &Connection, dir: &Path) -> anyhow::Result<()> {
     db.execute_batch("BEGIN; DELETE FROM plays; DELETE FROM song_artists; DELETE FROM songs; COMMIT;")?;
     // Nothing of it stays behind in free pages, the journal, the backup, or damaged files
@@ -1913,6 +1967,26 @@ mod tests {
         assert_eq!(row(&db, "legacyTagged").0, Some("acct1".into()));
 
         drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recent_songs_orders_by_latest_play_and_deduplicates() {
+        let dir = temp_dir();
+        let mut db = open(&dir).unwrap();
+        let a = begin(&mut db, &song("a"), Some("acct1"), None, 1_000).unwrap();
+        finish(&db, a, 60_000, End::Done).unwrap();
+        let b = begin(&mut db, &song("b"), None, None, 2_000).unwrap();
+        finish(&db, b, 60_000, End::Done).unwrap();
+        // Playing "a" again later moves it ahead of "b" without duplicating it.
+        let a2 = begin(&mut db, &song("a"), Some("acct1"), None, 3_000).unwrap();
+        finish(&db, a2, 60_000, End::Done).unwrap();
+        drop(db);
+
+        let ids: Vec<String> = recent_songs(&dir, 10).unwrap().into_iter().map(|t| t.id).collect();
+        assert_eq!(ids, vec!["a", "b"]);
+        let limited: Vec<String> = recent_songs(&dir, 1).unwrap().into_iter().map(|t| t.id).collect();
+        assert_eq!(limited, vec!["a"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -36,6 +36,16 @@ pub(super) struct PlayCounts {
     retry_at: Option<std::time::Instant>,
 }
 
+/// Unique recently played songs for Home's realtime "Played lately" shelf, read off the UI
+/// thread so scrolling and animations never wait on SQLite.
+#[derive(Default)]
+pub(super) struct RecentPlays {
+    ready: Option<Arc<Vec<Track>>>,
+    asked: Option<u64>,
+    rx: Option<crossbeam_channel::Receiver<anyhow::Result<Vec<Track>>>>,
+    retry_at: Option<std::time::Instant>,
+}
+
 enum Start {
     Usual,
     Swap,
@@ -1879,16 +1889,119 @@ impl App {
         match note {
             Some(crate::history::Note::Cleared) => {
                 self.recap.forget();
+                self.recent_plays.ready = None;
+                self.recent_plays.asked = None;
                 self.toast(crate::tr!("settings-history-cleared"));
             }
             Some(crate::history::Note::LegacyAssigned) => {
                 self.recap.reload();
+                self.reload_recent_plays();
             }
             Some(crate::history::Note::Exported(n)) => self.toast(crate::tr!("settings-history-exported", count = n)),
             Some(crate::history::Note::Failed(e)) => self.toast(e),
             None => {}
         }
         self.sync_play_counts(ctx);
+        self.sync_recent_plays(ctx);
+    }
+
+    /// Force Home's "Played lately" shelf to re-read `history.db` on the next frame.
+    pub(super) fn reload_recent_plays(&mut self) {
+        self.recent_plays.asked = None;
+        self.recent_plays.retry_at = None;
+    }
+
+    /// Keep unique recently played songs up to date whenever `history.db` changes.
+    fn sync_recent_plays(&mut self, ctx: &egui::Context) {
+        let changes = self.listening.changes();
+        if let Some(rx) = &self.recent_plays.rx {
+            match rx.try_recv() {
+                Ok(Ok(songs)) => {
+                    self.recent_plays.ready = Some(Arc::new(songs));
+                    self.recent_plays.rx = None;
+                }
+                Ok(Err(e)) => {
+                    log::warn!("history: couldn't load recent songs: {e:#}");
+                    self.recent_plays.rx = None;
+                    self.recent_plays.retry_at = Some(std::time::Instant::now() + PLAY_COUNTS_RETRY);
+                }
+                Err(crossbeam_channel::TryRecvError::Empty) => {}
+                Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                    self.recent_plays.rx = None;
+                    self.recent_plays.retry_at = Some(std::time::Instant::now() + PLAY_COUNTS_RETRY);
+                }
+            }
+        }
+        if self.recent_plays.rx.is_some() || self.recent_plays.asked == Some(changes) {
+            return;
+        }
+        if !matches!(self.page, super::Page::Home) {
+            return;
+        }
+        if let Some(at) = self.recent_plays.retry_at {
+            let now = std::time::Instant::now();
+            if now < at {
+                ctx.request_repaint_after(at - now);
+                return;
+            }
+        }
+        self.recent_plays.retry_at = None;
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let (dir, backend) = (self.backend.data_dir().to_owned(), self.backend.clone());
+        let spawned = std::thread::Builder::new().name("recent-plays".into()).spawn(move || {
+            let _ = tx.send(crate::history::recent_songs(&dir, 30));
+            backend.wake();
+        });
+        match spawned {
+            Ok(_) => {
+                self.recent_plays.asked = Some(changes);
+                self.recent_plays.rx = Some(rx);
+            }
+            Err(e) => {
+                log::warn!("history: couldn't start the recent plays thread: {e}");
+                self.recent_plays.retry_at = Some(std::time::Instant::now() + PLAY_COUNTS_RETRY);
+                ctx.request_repaint_after(PLAY_COUNTS_RETRY);
+            }
+        }
+    }
+
+    /// Cards for Home's realtime "Played lately" shelf: the currently playing song first,
+    /// followed by unique recent songs from `history.db` (including imported legacy plays).
+    pub(super) fn played_lately_cards(&self, limit: usize) -> Vec<crate::model::Card> {
+        use crate::model::{Card, Target};
+        let mut cards = Vec::with_capacity(limit);
+        let mut seen = std::collections::HashSet::with_capacity(limit);
+        let push_track = |track: &Track, cards: &mut Vec<Card>, seen: &mut std::collections::HashSet<String>| {
+            if cards.len() >= limit
+                || track.id.is_empty()
+                || track.title.is_empty()
+                || self.hiding.hides(track)
+                || (self.hide_explicit && track.explicit)
+                || self.blocklist.is_blocked(track).is_some()
+                || !seen.insert(track.id.clone())
+            {
+                return;
+            }
+            cards.push(Card {
+                title: track.title.clone(),
+                subtitle: track.artist_line(),
+                thumbs: track.thumbs.clone(),
+                target: Target::Song(track.clone()),
+                round: false,
+                links: track.artists.clone(),
+                album: track.album.as_ref().map(|a| a.name.clone()),
+                album_explicit: false,
+            });
+        };
+        if let Some(track) = self.current().or_else(|| self.heard_song()) {
+            push_track(track, &mut cards, &mut seen);
+        }
+        if let Some(recent) = &self.recent_plays.ready {
+            for track in recent.iter() {
+                push_track(track, &mut cards, &mut seen);
+            }
+        }
+        cards
     }
 
     /// The plays the Most played sort goes by, read again whenever the history changes.
