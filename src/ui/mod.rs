@@ -1762,6 +1762,14 @@ impl App {
         let lyric_prefs = lyric_prefs::Prefs::load(&get);
         lyric_prefs.share();
         backend.set_lyric_match_tolerance(lyric_prefs.match_tolerance);
+        let saved_look = get("np_look").map(|k| np_controls::Look::from_key(&k)).unwrap_or_default();
+        let saved_vinyl = get("vinyl_mode").is_some_and(|v| v == "1");
+        let np_look = if saved_vinyl && saved_look == np_controls::Look::Theme {
+            np_controls::Look::Record
+        } else {
+            saved_look
+        };
+        let vinyl_mode = np_look == np_controls::Look::Record;
         let mut app = Self {
             song_sound: song_sound::SongSound::load(backend.data_dir(), get("podcast_speed").and_then(|v| v.parse::<f32>().ok()).filter(|v| v.is_finite()).unwrap_or(1.0).clamp(crate::audio::tempo::MIN_SPEED, crate::audio::tempo::MAX_SPEED)),
             backend,
@@ -2114,8 +2122,8 @@ impl App {
             np_queue_beside: get("np_queue_beside").is_some_and(|v| v == "1"),
             np_playlist: get("np_playlist").is_some_and(|v| v == "1"),
             lyrics_hide_bar: get("lyrics_hide_bar").is_some_and(|v| v == "1"),
-            np_look: get("np_look").map(|k| np_controls::Look::from_key(&k)).unwrap_or_default(),
-            np_look_shown: get("np_look").map(|k| np_controls::Look::from_key(&k)).unwrap_or_default(),
+            np_look,
+            np_look_shown: np_look,
             np_look_fade: 1.0,
             np_rest: get("np_rest").is_none_or(|v| v == "1"),
             np_controls: 1.0,
@@ -2227,7 +2235,7 @@ impl App {
             lyric_view: Default::default(),
             lyric_clock: Default::default(),
             record_angle: 0.0,
-            vinyl_mode: get("vinyl_mode").is_some_and(|v| v == "1"),
+            vinyl_mode,
             vinyl_rotate: get("vinyl_rotate").is_none_or(|v| v == "1"),
             vinyl_speed: get("vinyl_speed").and_then(|v| v.parse::<f32>().ok()).unwrap_or(12.0).clamp(1.8, 45.0),
             vinyl_beat: get("vinyl_beat").is_none_or(|v| v == "1"),

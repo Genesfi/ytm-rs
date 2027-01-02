@@ -5062,6 +5062,7 @@ fn settings_appearance(app: &mut App, ui: &mut Ui) {
                 for look in super::np_controls::Look::ALL {
                     if option_row(ui, look.name(), look == app.np_look).clicked() {
                         app.np_look = look;
+                        app.vinyl_mode = look == super::np_controls::Look::Record;
                         ui.close();
                     }
                 }
@@ -5099,7 +5100,13 @@ fn settings_appearance(app: &mut App, ui: &mut Ui) {
         });
         divider(ui);
         setting_row(ui, tr!("settings-vinyl-disc"), Some(tr!("settings-vinyl-disc-desc")), |ui| {
-            toggle(ui, &mut app.vinyl_mode, tr!("settings-vinyl-disc"));
+            if toggle(ui, &mut app.vinyl_mode, tr!("settings-vinyl-disc")).changed() {
+                if app.vinyl_mode {
+                    app.np_look = super::np_controls::Look::Record;
+                } else if app.np_look == super::np_controls::Look::Record {
+                    app.np_look = super::np_controls::Look::Theme;
+                }
+            }
         });
         if app.vinyl_mode {
             divider(ui);

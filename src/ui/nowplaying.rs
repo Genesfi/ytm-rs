@@ -2192,9 +2192,6 @@ fn cover_column(app: &mut App, ui: &mut Ui, col: Rect, track: &crate::model::Tra
         if is_vinyl && (app.vinyl_mode || cs.record_details) {
             let halo = (app.vinyl_beat && ((app.playing() && !app.buffering) || vinyl_pulse > 0.002)).then_some((app.accent_color(), vinyl_pulse));
             paint_vinyl_disc(ui, art.center(), disc_r, track, video_tex.as_ref(), angle, tint, px, 0.964, halo, false);
-            if !app.vinyl_mode && app.np_look_shown == np_controls::Look::Record {
-                np_controls::record_light(ui, art.center(), disc_r);
-            }
         } else {
             super::cover_fade::show(ui, "np", track, |ui, t| widgets::paint_disc(ui, art.center(), side / 2.0, t, angle, tint, px));
         }

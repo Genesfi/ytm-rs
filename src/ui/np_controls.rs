@@ -213,6 +213,7 @@ pub(super) fn look_dots(app: &mut App, ui: &mut Ui, center: egui::Pos2) {
     }
     if let Some(look) = pick {
         app.np_look = look;
+        app.vinyl_mode = look == Look::Record;
     }
 }
 
@@ -298,6 +299,7 @@ pub(super) fn record_progress(ui: &Ui, c: egui::Pos2, r: f32, f: f32, shown: f32
 }
 
 /// Light lying on a record while the cover on it turns: two soft beams across it.
+#[allow(dead_code)]
 pub(super) fn record_light(ui: &Ui, c: egui::Pos2, r: f32) {
     const STEPS: u32 = 96;
     let mut mesh = egui::Mesh::default();
