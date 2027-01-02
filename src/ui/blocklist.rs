@@ -175,6 +175,7 @@ impl Blocklist {
         true
     }
 
+    #[allow(dead_code)]
     pub fn is_listen_blocked(&self, video_id: &str, title: &str, artist: &str) -> bool {
         if !artist.is_empty() && self.is_artist_blocked(artist) {
             return true;
@@ -255,6 +256,7 @@ mod tests {
             video: false,
             explicit: false,
             stands_for: None,
+            ..Track::default()
         }
     }
 

@@ -241,11 +241,11 @@ pub(super) fn surface() -> egui::Frame {
     // A theme's own dialog fill; see-through only when what's behind is really frosted.
     let wanted = look.menu_look.dialog_alpha.unwrap_or(look.menu_look.alpha);
     let alpha = if look.glass.dialog.is_some() && crate::shader::glass_ready() { wanted } else { wanted.max(0.85) };
-    let dark = crate::preset::hex(&look.menu_color).map_or(Color32::from_gray(28), |c| theme::with_alpha(c, alpha));
+    let dark = crate::preset::colour(&look.menu_color).map_or(Color32::from_gray(28), |c| theme::with_alpha(c, alpha));
     egui::Frame::new()
         .fill(if theme::light() { theme::surface_fill() } else { dark })
         .stroke(if look.dialog_bottom_line { Stroke::NONE } else { Stroke::new(1.0, rule_color()) })
-        .corner_radius(look.menu_radius.unwrap_or(16.0).clamp(0.0, 32.0) as u8)
+        .corner_radius(theme::menu_radius())
         .shadow(egui::epaint::Shadow { offset: [0, 24], blur: 70, spread: 0, color: theme::shade(0.55) })
 }
 
@@ -266,6 +266,9 @@ pub struct NotesDialog {
 }
 
 pub fn dialog(app: &mut App, ctx: &egui::Context) {
+    if app.move_downloads.moving() {
+        return;
+    }
     let Some(d) = app.notes_dialog.clone() else { return };
     let body = app.updater.as_ref().and_then(|u| u.notes(&d.version));
     // For a packaged copy, which can't install it itself: the new package to download,
@@ -278,7 +281,7 @@ pub fn dialog(app: &mut App, ctx: &egui::Context) {
     // Only while that version is still the one downloaded: a later check moves the
     // state on (an Available one to Checking), and Restart would then install nothing.
     let ready = app.updater.as_ref().is_some_and(|u| matches!(u.state(), crate::update::State::Ready { version, .. } if d.ready && version == d.version));
-    let (mut close, mut restart) = (false, false);
+    let (mut close, mut restart, mut dismiss_update) = (false, false, false);
     let accent = app.accent_color();
     widgets::modal_extras(ctx, egui::Id::unique("release-notes"));
     let modal = egui::Modal::new(egui::Id::unique("release-notes")).frame(surface()).backdrop_color(theme::shade(0.55)).show(ctx, |ui| {
@@ -291,11 +294,11 @@ pub fn dialog(app: &mut App, ctx: &egui::Context) {
                 ui.add_space(22.0);
                 let label = if available.is_some() { crate::tr!("window-update-available") } else if ready { crate::tr!("window-update-ready") } else { crate::tr!("settings-whats-new") };
                 let mut j = LayoutJob::default();
-                j.append(&label.to_uppercase(), 0.0, TextFormat { font_id: theme::semibold(12.0), color: theme::text_dim(), extra_letter_spacing: 1.0, ..Default::default() });
+                j.append(&crate::i18n::upper(label), 0.0, TextFormat { font_id: theme::semibold(12.0), color: theme::text_dim(), extra_letter_spacing: 1.0, ..Default::default() });
                 ui.label(j);
             });
             ui.add_space(8.0);
-            ui.label(egui::RichText::new(format!("ytm-rs {}", d.version)).font(theme::bold(26.0)).color(theme::text()));
+            ui.label(egui::RichText::new(format!("Aeri {}", d.version)).font(theme::bold(26.0)).color(theme::text()));
             ui.add_space(6.0);
             let sub = if available.is_some() {
                 crate::tr!("window-notes-status", version = crate::update::current_version(), step = crate::update::package_step())
@@ -336,20 +339,34 @@ pub fn dialog(app: &mut App, ctx: &egui::Context) {
                         ui.ctx().open_url(egui::OpenUrl::new_tab(url));
                         close = true;
                     }
-                    close |= widgets::pill(ui, crate::tr!("window-later"), None, false).clicked();
+                    if widgets::pill(ui, crate::tr!("window-later"), None, false).clicked() {
+                        close = true;
+                        dismiss_update = true;
+                    }
                 } else if available.is_some() {
-                    close = widgets::pill(ui, crate::tr!("ui-close"), None, true).clicked();
+                    if widgets::pill(ui, crate::tr!("ui-close"), None, true).clicked() {
+                        close = true;
+                        dismiss_update = true;
+                    }
                 } else if ready {
                     restart = widgets::pill(ui, crate::tr!("settings-restart-to-update"), None, true).clicked();
-                    close = widgets::pill(ui, crate::tr!("window-later"), None, false).clicked();
+                    if widgets::pill(ui, crate::tr!("window-later"), None, false).clicked() {
+                        close = true;
+                        dismiss_update = true;
+                    }
                 } else {
                     close = widgets::pill(ui, crate::tr!("ui-close"), None, true).clicked();
                 }
             });
         });
     });
+    if dismiss_update {
+        app.update_dismissed = Some(d.version.clone());
+    }
     if close || modal.should_close() {
         app.notes_dialog = None;
+        // A question may have waited for it.
+        ctx.request_repaint();
     }
     if restart {
         app.notes_dialog = None;
@@ -359,6 +376,9 @@ pub fn dialog(app: &mut App, ctx: &egui::Context) {
 
 /// "Updated to X" in the corner on the first launch of a new version.
 pub fn card(app: &mut App, ctx: &egui::Context) {
+    if app.move_downloads.pending() {
+        return;
+    }
     let Some(version) = app.whats_new.clone() else { return };
     let Some(md) = app.updater.as_ref().and_then(|u| u.notes(&version)) else { return };
     let (items, more) = summary(&parse(&md));
@@ -378,8 +398,7 @@ pub fn card(app: &mut App, ctx: &egui::Context) {
         .fixed_pos(at + vec2(0.0, 16.0 * (1.0 - t)))
         .show(ctx, |ui| {
             ui.multiply_opacity(t);
-            let radius = crate::preset::active().app.menu_radius.unwrap_or(14.0).clamp(0.0, 32.0) as u8;
-            surface().corner_radius(radius).inner_margin(Margin { left: 18, right: 12, top: 14, bottom: 16 }).show(ui, |ui| {
+            surface().inner_margin(Margin { left: 18, right: 12, top: 14, bottom: 16 }).show(ui, |ui| {
                 ui.set_width(330.0);
                 ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
                 ui.horizontal_top(|ui| {
@@ -396,7 +415,7 @@ pub fn card(app: &mut App, ctx: &egui::Context) {
                 ui.add_space(10.0);
                 let mut lines: Vec<String> = items.clone();
                 if more > 0 {
-                    lines.push(if more == 1 { "+ 1 more change".to_owned() } else { format!("+ {more} more changes") });
+                    lines.push(crate::tr!("window-more-changes", count = more));
                 }
                 for (i, l) in lines.iter().enumerate() {
                     let faint = more > 0 && i == lines.len() - 1;

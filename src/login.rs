@@ -92,8 +92,13 @@ pub fn spawn(site: Site, profile_dir: PathBuf, done: impl FnOnce(Outcome) + Send
                     .arg(&profile_dir)
                     .arg(crate::i18n::current())
                     .stdin(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .output()
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped());
+                let mut child = cmd.spawn()?;
+                if let Some(stderr) = child.stderr.take() {
+                    log_stderr("sign-in window", stderr);
+                }
+                child.wait_with_output()
             });
             done(match res {
                 Err(e) => Outcome::Failed(format!("could not start sign-in window: {e}")),
@@ -113,6 +118,91 @@ pub fn spawn(site: Site, profile_dir: PathBuf, done: impl FnOnce(Outcome) + Send
             })
         })
         .expect("spawn login thread");
+}
+
+/// What a webview window's process writes to stderr, in the log as it comes: WebKitGTK,
+/// GTK and GStreamer say there why a page hangs or stays blank ("GStreamer element
+/// autoaudiosink not found", #625), which nothing else shows. Read on its own thread, so
+/// the window's outcome never waits for its helpers to let go of stderr.
+pub fn log_stderr(window: &'static str, stderr: impl std::io::Read + Send + 'static) {
+    let spawned = std::thread::Builder::new()
+        .name("window-stderr".into())
+        .spawn(move || watch_stderr(stderr, |m| log::info!("{window}: {m}")));
+    if let Err(e) = spawned {
+        log::debug!("{window}: stderr not read: {e}");
+    }
+}
+
+/// Reads stderr to its end, a line at a time and only its start, and hands on each
+/// diagnostic it knows, once. Anything else can quote the page's addresses, cookies or
+/// account, so it's only counted.
+fn watch_stderr(stderr: impl std::io::Read, mut log: impl FnMut(&str)) {
+    use std::io::{BufRead, Read};
+    const LONGEST: u64 = 1024;
+    const MOST: usize = 20;
+    let mut r = std::io::BufReader::new(stderr);
+    let mut line = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    let mut other = 0;
+    loop {
+        line.clear();
+        match (&mut r).take(LONGEST).read_until(b'\n', &mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        // A longer line: the rest of it goes unread.
+        if line.last() != Some(&b'\n') && r.skip_until(b'\n').is_err() {
+            break;
+        }
+        let text = String::from_utf8_lossy(&line);
+        if text.trim().is_empty() {
+            continue;
+        }
+        match diagnostic(text.trim()) {
+            Some(d) if seen.contains(&d) => {}
+            Some(d) if seen.len() < MOST => {
+                log(&d);
+                seen.push(d);
+            }
+            _ => other += 1,
+        }
+    }
+    if other > 0 {
+        log(&format!("{other} other line(s) not shown: they can quote the page's addresses, cookies or account"));
+    }
+}
+
+/// A stderr line we know, in words that can't carry anything from the page: names are
+/// only repeated when they're on these lists.
+fn diagnostic(line: &str) -> Option<String> {
+    const ELEMENTS: &[&str] = &[
+        "autoaudiosink", "autovideosink", "pulsesink", "pipewiresink", "alsasink", "fakesink", "fakeaudiosink", "fakevideosink",
+        "appsink", "appsrc", "playbin", "playbin3", "decodebin", "decodebin3", "uridecodebin", "uridecodebin3",
+        "audioconvert", "audioresample", "volume", "videoconvert", "videoscale",
+    ];
+    const PROCESSES: &[&str] = &["WebKitWebProcess", "WebKitNetworkProcess", "WebKitGPUProcess", "ytm-rs"];
+    const DOMAINS: &[&str] = &["GLib", "GLib-GObject", "GLib-GIO", "GLib-Net", "Gtk", "Gdk", "GStreamer", "WebKit", "libsoup", "Pango", "Atk", "dconf"];
+    if let Some((_, rest)) = line.split_once("GStreamer element ") {
+        let element = rest.split_once(" not found")?.0;
+        let element = if ELEMENTS.contains(&element) { element } else { "(name not shown)" };
+        return Some(format!("GStreamer element {element} not found: a GStreamer plugins package is missing (autoaudiosink is in gst-plugins-good)"));
+    }
+    if line.contains("Failed to create GBM buffer") {
+        return Some("WebKit couldn't create a GBM buffer; WEBKIT_DISABLE_DMABUF_RENDERER=1 may help".into());
+    }
+    if line.contains("EGL display") {
+        return Some("WebKit couldn't open an EGL display".into());
+    }
+    if line.contains("Error 71 (Protocol error)") {
+        return Some("Wayland protocol error 71: the window lost its connection to the compositor".into());
+    }
+    // GLib's own form, "(WebKitWebProcess:6120): GLib-GObject-CRITICAL **: …": who and how
+    // bad, not what.
+    let (who, rest) = line.strip_prefix('(')?.split_once("): ")?;
+    let (process, _) = who.split_once(':')?;
+    let (domain, level) = rest.split_once(" **")?.0.rsplit_once('-')?;
+    (PROCESSES.contains(&process) && DOMAINS.contains(&domain) && matches!(level, "CRITICAL" | "WARNING" | "ERROR"))
+        .then(|| format!("{process}: {domain} {level} (what it said isn't shown)"))
 }
 
 /// For a webview window's process. WebKitGTK's DMA-BUF renderer draws nothing at all
@@ -207,6 +297,32 @@ fn store_id(profile_dir: &std::path::Path) -> [u8; 16] {
     id
 }
 
+/// The sign-in process's menu bar: an Edit menu, so the standard editing shortcuts reach
+/// the page, and ⌘W to close the window. Kept alive by the caller for as long as it runs.
+#[cfg(target_os = "macos")]
+fn edit_menu() -> Option<tray_icon::menu::Menu> {
+    use tray_icon::menu::{Menu, PredefinedMenuItem as Item, Submenu};
+    // macOS titles the first menu with the app's name, whatever it's given.
+    let app = Submenu::with_items("", true, &[&Item::close_window(None)]).ok()?;
+    let edit = Submenu::with_items(
+        crate::tr!("login-menu-edit"),
+        true,
+        &[
+            &Item::undo(None),
+            &Item::redo(None),
+            &Item::separator(),
+            &Item::cut(None),
+            &Item::copy(None),
+            &Item::paste(None),
+            &Item::select_all(None),
+        ],
+    )
+    .ok()?;
+    let menu = Menu::with_items(&[&app, &edit]).ok()?;
+    menu.init_for_nsapp();
+    Some(menu)
+}
+
 fn run(site: Site, profile_dir: PathBuf) -> anyhow::Result<Outcome> {
     let mut event_loop = EventLoopBuilder::<()>::with_user_event().build();
 
@@ -214,6 +330,10 @@ fn run(site: Site, profile_dir: PathBuf) -> anyhow::Result<Outcome> {
         .with_title(site.title())
         .with_inner_size(tao::dpi::LogicalSize::new(480.0, 720.0))
         .build(&event_loop)?;
+    // macOS hands ⌘V, ⌘C, ⌘X, ⌘A and ⌘Z to a web view only through the app's Edit
+    // menu, and this process had none, so an email or password couldn't be pasted.
+    #[cfg(target_os = "macos")]
+    let _menu = edit_menu();
 
     let proxy = event_loop.create_proxy();
     #[cfg(target_os = "macos")]
@@ -275,6 +395,43 @@ fn run(site: Site, profile_dir: PathBuf) -> anyhow::Result<Outcome> {
 #[cfg(test)]
 mod tests {
     use super::domain_matches;
+
+    #[test]
+    fn only_known_window_errors_reach_the_log_and_in_our_words() {
+        let long = "x".repeat(5000);
+        let mut stderr = format!(
+            "GStreamer element autoaudiosink not found. Please install it\n\n\
+            (WebKitWebProcess:6120): GLib-GObject-CRITICAL **: 22:29:05.005: invalid (NULL) pointer instance\n\
+            (WebKitWebProcess:6121): GLib-GObject-CRITICAL **: 22:29:05.006: SAPISID=secret\n\
+            {long}GStreamer element secret not found\n\
+            GStreamer element pulsesink not found\n\
+            GStreamer element 0123456789abcdef0123456789abcdef not found\n\
+            Cookie: SAPISID=secret; SID=secret\n\
+            (x:1): SAPISID=secret-WARNING **: token\n\
+            (secret:1): GLib-WARNING **: token\n\
+            (WebKitWebProcess:1): secret-WARNING **: token\n\
+            GStreamer element autoaudiosink not found. Please install it\n"
+        )
+        .into_bytes();
+        stderr.extend_from_slice(b"\xff\xfe SID=\xc3 secret\n");
+        stderr.extend_from_slice(b"Failed to create GBM buffer of size 480x720: Invalid argument");
+        let mut logged = Vec::new();
+        super::watch_stderr(&stderr[..], |m| logged.push(m.to_owned()));
+        assert_eq!(
+            logged,
+            [
+                "GStreamer element autoaudiosink not found: a GStreamer plugins package is missing (autoaudiosink is in gst-plugins-good)",
+                "WebKitWebProcess: GLib-GObject CRITICAL (what it said isn't shown)",
+                "GStreamer element pulsesink not found: a GStreamer plugins package is missing (autoaudiosink is in gst-plugins-good)",
+                "GStreamer element (name not shown) not found: a GStreamer plugins package is missing (autoaudiosink is in gst-plugins-good)",
+                "WebKit couldn't create a GBM buffer; WEBKIT_DISABLE_DMABUF_RENDERER=1 may help",
+                "6 other line(s) not shown: they can quote the page's addresses, cookies or account",
+            ]
+        );
+        let mut none = Vec::new();
+        super::watch_stderr(&b""[..], |m| none.push(m.to_owned()));
+        assert!(none.is_empty());
+    }
 
     #[test]
     fn parent_domain_cookies_go_to_subdomains() {

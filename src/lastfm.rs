@@ -5,19 +5,28 @@
 //! browser, then trade the token for a session key (kept in Credential Manager).
 //! Scrobbles that can't be sent (offline, Last.fm down) wait in `lastfm_queue.json`
 //! and go out with the next one.
+//!
+//! Last.fm needs YTM_LASTFM_API_KEY/SECRET at build time; without them it's off. build.rs
+//! masks them so neither is a plain string in the binary.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
-use crate::scrobble_store::{Credentials, QueueFile, Vault};
+use crate::scrobble_store::{Credentials, QueueFile, SEPARATOR, Vault, load_login};
 
 use md5::{Digest, Md5};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-const API_KEY: &str = "f66d99b311f6d58e14be93a8a6cd8893";
-const SECRET: &str = "403541d654c21a4fcd515c9b3eb474d9";
+/// The API key and secret this build was given, unmasked (see build.rs).
+static API: LazyLock<Option<(String, String)>> = LazyLock::new(|| {
+    let masked: Option<(&[u8], &[u8])> = include!(concat!(env!("OUT_DIR"), "/lastfm_key.rs"));
+    let (masked, pad) = masked?;
+    unmask(masked, std::hint::black_box(pad))
+});
+
 const ROOT: &str = "https://ws.audioscrobbler.com/2.0/";
 const VAULT: &str = "lastfm";
 /// Last.fm takes up to 50 scrobbles per request.
@@ -52,15 +61,42 @@ static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| Mutex::new(State { sessi
 /// One send at a time, so a queued scrobble never goes out twice.
 static SENDING: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(Default::default);
 
-/// Load the saved session and any scrobbles still waiting to be sent.
+/// Set when Last.fm turned the saved session down, until the UI picks it up.
+static REVOKED: AtomicBool = AtomicBool::new(false);
+
+/// Text that build.rs masked.
+pub(crate) fn unmask_text(masked: &[u8], pad: &[u8]) -> Option<String> {
+    String::from_utf8(masked.iter().zip(pad).map(|(a, b)| a ^ b).collect()).ok()
+}
+
+fn unmask(masked: &[u8], pad: &[u8]) -> Option<(String, String)> {
+    let plain = unmask_text(masked, pad)?;
+    let (key, secret) = plain.split_once('\n')?;
+    Some((key.to_owned(), secret.to_owned()))
+}
+
+/// Whether this build has an API key, so Last.fm can be used at all.
+pub fn available() -> bool {
+    API.is_some()
+}
+
+/// Whether Last.fm signed the user out since the last call: their session was revoked,
+/// or belongs to an older API key.
+pub fn take_revoked() -> bool {
+    REVOKED.swap(false, Ordering::Relaxed)
+}
+
+/// Load the saved session and any scrobbles still waiting to be sent. A build without
+/// an API key leaves them alone, signed out.
 pub fn init(data_dir: &Path) {
-    *STATE.lock().unwrap() = load_state(data_dir, Arc::new(Vault));
+    if available() {
+        *STATE.lock().unwrap() = load_state(data_dir, Arc::new(Vault));
+    }
 }
 
 fn load_state(data_dir: &Path, credentials: Arc<dyn Credentials>) -> State {
-    let session = credentials.get(VAULT, data_dir).and_then(|b| {
-        let s = String::from_utf8(b).ok()?;
-        let (name, key) = s.split_once('\n')?;
+    let session = load_login(credentials.as_ref(), VAULT, data_dir).and_then(|s| {
+        let (name, key) = s.split_once(SEPARATOR)?;
         if name.trim().is_empty() || key.trim().is_empty() {
             return None;
         }
@@ -98,7 +134,7 @@ fn save_session(data_dir: &Path, credentials: &dyn Credentials, session: &Sessio
     anyhow::ensure!(!session.name.trim().is_empty() && !session.key.trim().is_empty(), "last.fm: incomplete session");
     // Drop any ownerless queue before startup could recover it with the new credentials.
     let queue = QueueFile(data_dir.join("lastfm_queue.json")).prepare(&session.name)?;
-    credentials.set(VAULT, data_dir, format!("{}\n{}", session.name, session.key).as_bytes())?;
+    credentials.set(VAULT, data_dir, format!("{}{SEPARATOR}{}", session.name, session.key).as_bytes())?;
     Ok(queue)
 }
 
@@ -119,7 +155,8 @@ fn is_current(st: &State, session: &Arc<Session>) -> bool {
 pub async fn sign_in(http: &reqwest::Client) -> anyhow::Result<String> {
     let token = call(http, "auth.getToken", &[], None, false).await?;
     let token = token["token"].as_str().ok_or_else(|| anyhow::anyhow!("no token from Last.fm"))?.to_owned();
-    open_browser(&format!("https://www.last.fm/api/auth/?api_key={API_KEY}&token={token}"));
+    let (key, _) = api()?;
+    open_browser(&format!("https://www.last.fm/api/auth/?api_key={key}&token={token}"));
     let t0 = std::time::Instant::now();
     loop {
         tokio::time::sleep(Duration::from_secs(3)).await;
@@ -134,12 +171,12 @@ pub async fn sign_in(http: &reqwest::Client) -> anyhow::Result<String> {
                 };
                 let queue = save_session(&data_dir, credentials.as_ref(), &session)?;
                 use_session(&mut STATE.lock().unwrap(), session, queue);
-                log::info!("last.fm: signed in as {name}");
+                log::info!("last.fm: signed in");
                 return Ok(name);
             }
             // 14: not allowed yet.
             Err(e) if code(&e) == Some(14) && t0.elapsed() < SIGN_IN_WAIT => {}
-            Err(e) if code(&e) == Some(14) => anyhow::bail!("Last.fm wasn't allowed in time"),
+            Err(e) if code(&e) == Some(14) => anyhow::bail!(crate::tr!("settings-lastfm-not-allowed")),
             Err(e) => return Err(e),
         }
     }
@@ -158,15 +195,17 @@ fn now_playing_with<F: Future<Output = anyhow::Result<()>> + Send>(state: &Mutex
             log::debug!("last.fm: skipping now playing from a replaced session");
             return;
         }
-        match send(session).await {
+        let result = send(session.clone()).await;
+        match result {
             Ok(()) => log::debug!("last.fm: now playing sent"),
+            Err(e) if code(&e) == Some(9) => revoked(&mut state.lock().unwrap(), &session),
             Err(e) => log::warn!("last.fm: now playing failed: {e:#}"),
         }
     }
 }
 
 async fn send_now_playing(http: &reqwest::Client, s: &Scrobble, session: &Session) -> anyhow::Result<()> {
-    let duration = s.duration.map(|d| d.to_string());
+    let duration = s.duration.filter(|&d| d > 0).map(|d| d.to_string());
     let mut params = vec![("artist", s.artist.as_str()), ("track", s.track.as_str())];
     if let Some(album) = &s.album {
         params.push(("album", album));
@@ -234,10 +273,8 @@ fn scrobble_with<F: Future<Output = anyhow::Result<Value>> + Send>(
                     st.queue.drain(..count);
                     persist_queue(&st);
                 }
-                // 9: the session was revoked on last.fm.
                 Err(e) if code(&e) == Some(9) => {
-                    log::warn!("last.fm: session no longer valid; signing out");
-                    disconnect(&mut st);
+                    revoked(&mut st, &session);
                     break;
                 }
                 // Offline or Last.fm trouble (11, 16, 29): keep them for next time.
@@ -250,8 +287,8 @@ fn scrobble_with<F: Future<Output = anyhow::Result<Value>> + Send>(
     }
 }
 
-async fn send_batch(http: &reqwest::Client, batch: &[Scrobble], sk: &str) -> anyhow::Result<Value> {
-    let fields: Vec<(String, String)> = batch
+fn batch_fields(batch: &[Scrobble]) -> Vec<(String, String)> {
+    batch
         .iter()
         .enumerate()
         .flat_map(|(i, s)| {
@@ -259,12 +296,16 @@ async fn send_batch(http: &reqwest::Client, batch: &[Scrobble], sk: &str) -> any
             if let Some(album) = &s.album {
                 f.push((format!("album[{i}]"), album.clone()));
             }
-            if let Some(d) = s.duration {
+            if let Some(d) = s.duration.filter(|&d| d > 0) {
                 f.push((format!("duration[{i}]"), d.to_string()));
             }
             f
         })
-        .collect();
+        .collect()
+}
+
+async fn send_batch(http: &reqwest::Client, batch: &[Scrobble], sk: &str) -> anyhow::Result<Value> {
+    let fields = batch_fields(batch);
     let params: Vec<(&str, &str)> = fields.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
     call(http, "track.scrobble", &params, Some(sk), true).await
 }
@@ -275,6 +316,25 @@ fn persist_queue(st: &State) {
     {
         log::warn!("last.fm: couldn't save queued plays: {e:#}");
     }
+}
+
+/// Error 9: the session was revoked on last.fm, or was made with an older API key. Sign
+/// out and tell the UI, unless a newer session took its place meanwhile. Unlike signing
+/// out by hand, the queue file stays: it names the account, so signing in again as it
+/// sends the plays, and signing in as someone else discards them.
+fn revoked(st: &mut State, session: &Arc<Session>) {
+    if is_current(st, session) {
+        log::warn!("last.fm: session no longer valid; signing out");
+        persist_queue(st);
+        st.queue.clear();
+        st.session = None;
+        st.credentials.delete(VAULT, &st.data_dir);
+        REVOKED.store(true, Ordering::Relaxed);
+    }
+}
+
+fn api() -> anyhow::Result<&'static (String, String)> {
+    API.as_ref().ok_or_else(|| anyhow::anyhow!(crate::tr!("settings-lastfm-unavailable")))
 }
 
 /// Last.fm's error number, from an error `call` returned.
@@ -294,7 +354,7 @@ impl std::fmt::Display for ApiError {
 impl std::error::Error for ApiError {}
 
 /// md5 of every parameter as name+value, sorted by name, then the secret.
-fn signature(params: &[(&str, &str)]) -> String {
+fn signature(params: &[(&str, &str)], secret: &str) -> String {
     let mut sorted = params.to_vec();
     sorted.sort_by(|a, b| a.0.cmp(b.0));
     let mut h = Md5::new();
@@ -302,17 +362,18 @@ fn signature(params: &[(&str, &str)]) -> String {
         h.update(k.as_bytes());
         h.update(v.as_bytes());
     }
-    h.update(SECRET.as_bytes());
+    h.update(secret.as_bytes());
     format!("{:x}", h.finalize())
 }
 
 async fn call(http: &reqwest::Client, method: &str, params: &[(&str, &str)], sk: Option<&str>, post: bool) -> anyhow::Result<Value> {
-    let mut all = vec![("method", method), ("api_key", API_KEY)];
+    let (key, secret) = api()?;
+    let mut all = vec![("method", method), ("api_key", key.as_str())];
     all.extend_from_slice(params);
     if let Some(sk) = sk {
         all.push(("sk", sk));
     }
-    let sig = signature(&all);
+    let sig = signature(&all, secret);
     all.push(("api_sig", &sig));
     all.push(("format", "json"));
     let req = if post { http.post(ROOT).form(&all) } else { http.get(ROOT).query(&all) };
@@ -323,136 +384,10 @@ async fn call(http: &reqwest::Client, method: &str, params: &[(&str, &str)], sk:
     Ok(v)
 }
 
-/// Fetch up to 2 normalized genre tags for an artist using Last.fm's public `artist.getTopTags`.
-pub async fn artist_tags(http: &reqwest::Client, artist: &str) -> anyhow::Result<Vec<String>> {
-    let v = call(http, "artist.getTopTags", &[("artist", artist), ("autocorrect", "1")], None, false).await?;
-    let Some(arr) = v["toptags"]["tag"].as_array() else {
-        return Ok(Vec::new());
-    };
-    let artist_low = artist.trim().to_lowercase();
-    let mut out: Vec<String> = Vec::new();
-    for item in arr {
-        let count = item["count"].as_u64().unwrap_or(0);
-        if count < 10 {
-            continue;
-        }
-        let Some(raw) = item["name"].as_str() else { continue };
-        let Some(norm) = normalize_genre(raw, &artist_low) else { continue };
-        if !out.iter().any(|g| g.eq_ignore_ascii_case(&norm)) {
-            out.push(norm);
-            if out.len() >= 2 {
-                break;
-            }
-        }
-    }
-    Ok(out)
-}
-
-fn normalize_genre(raw: &str, artist_low: &str) -> Option<String> {
-    let clean = raw.trim();
-    if clean.is_empty() || clean.len() > 32 {
-        return None;
-    }
-    let low = clean.to_lowercase();
-    if low == artist_low || low.chars().all(|c| c.is_ascii_digit()) {
-        return None;
-    }
-    const SKIP: &[&str] = &[
-        "seen live",
-        "female vocalists",
-        "female vocalist",
-        "male vocalists",
-        "male vocalist",
-        "japanese",
-        "japan",
-        "chinese",
-        "china",
-        "korean",
-        "korea",
-        "indonesia",
-        "indonesian",
-        "american",
-        "british",
-        "english",
-        "german",
-        "french",
-        "underground",
-        "under 2000 listeners",
-        "favorite",
-        "favourites",
-        "favorites",
-        "amazing",
-        "awesome",
-        "beautiful",
-        "chill",
-        "spotify",
-        "all",
-        "music",
-        "kamitsubaki",
-        "honkai impact",
-        "genshin impact",
-    ];
-    if SKIP.contains(&low.as_str()) {
-        return None;
-    }
-    let mapped = match low.as_str() {
-        "j-pop" | "jpop" => "J-Pop",
-        "j-rock" | "jrock" => "J-Rock",
-        "k-pop" | "kpop" => "K-Pop",
-        "c-pop" | "cpop" => "C-Pop",
-        "indo pop" | "indonesian pop" => "Indo Pop",
-        "indonesian indie" | "indo indie" => "Indonesian Indie",
-        "video game music" | "vgm" | "video game" => "Video Game Music",
-        "soundtrack" | "ost" | "game soundtrack" | "anime soundtrack" => "Soundtrack",
-        "anime" | "anisong" => "Anime",
-        "vocaloid" | "utaite" => return Some(if low == "vocaloid" { "Vocaloid" } else { "Utaite" }.to_owned()),
-        "rnb" | "r&b" | "rhythm and blues" => "R&B",
-        "hip-hop" | "hip hop" | "rap" => "Hip-Hop",
-        "lo-fi" | "lofi" => "Lo-Fi",
-        "edm" => "EDM",
-        "indie pop" => "Indie Pop",
-        "indie rock" => "Indie Rock",
-        "singer-songwriter" => "Singer-Songwriter",
-        "city pop" => "City Pop",
-        "electropop" => "Electropop",
-        "synthpop" => "Synthpop",
-        "electronic" | "electronica" | "atmospheric electronic" => "Electronic",
-        "alternative" | "alt-rock" | "alternative rock" => "Alternative",
-        "pop" => "Pop",
-        "indie" => "Indie",
-        "rock" => "Rock",
-        "classical" => "Classical",
-        "jazz" => "Jazz",
-        "folk" => "Folk",
-        "ballad" => "Ballad",
-        "metal" => "Metal",
-        "acoustic" => "Acoustic",
-        "ambient" => "Ambient",
-        "punk" => "Punk",
-        "soul" => "Soul",
-        "blues" => "Blues",
-        _ => {
-            // Title-case unknown genre tag.
-            let mut title = String::with_capacity(clean.len());
-            for (i, w) in clean.split_whitespace().enumerate() {
-                if i > 0 {
-                    title.push(' ');
-                }
-                let mut ch = w.chars();
-                if let Some(first) = ch.next() {
-                    for c in first.to_uppercase() {
-                        title.push(c);
-                    }
-                    title.push_str(&ch.as_str().to_lowercase());
-                }
-            }
-            return Some(title);
-        }
-    };
-    Some(mapped.to_owned())
-}
-
 fn open_browser(url: &str) {
+    if crate::open::blocked() {
+        return;
+    }
     #[cfg(windows)]
     unsafe {
         use windows::Win32::UI::Shell::ShellExecuteW;
@@ -463,7 +398,9 @@ fn open_browser(url: &str) {
     #[cfg(target_os = "macos")]
     let _ = std::process::Command::new("open").arg(url).spawn();
     #[cfg(all(unix, not(target_os = "macos")))]
-    let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    if let Err(e) = crate::open::url(url) {
+        log::warn!("Last.fm: couldn't open the browser: {e}");
+    }
 }
 
 #[cfg(test)]
@@ -479,19 +416,69 @@ mod tests {
 
     #[test]
     fn signature_sorts_params_and_appends_the_secret() {
-        let sig = signature(&[("method", "auth.getToken"), ("api_key", API_KEY)]);
+        let sig = signature(&[("method", "auth.getToken"), ("api_key", "key")], "secret");
         let mut h = Md5::new();
-        h.update(format!("api_key{API_KEY}methodauth.getToken{SECRET}"));
+        h.update("api_keykeymethodauth.getTokensecret");
         let want = format!("{:x}", h.finalize());
         assert_eq!(sig, want);
     }
 
+    #[tokio::test]
+    async fn a_revoked_session_keeps_its_plays_for_the_same_account() {
+        use crate::scrobble_tests::{MemoryCredentials, Profile};
+        let play = Scrobble { artist: "Artist".into(), track: "Track".into(), album: None, duration: None, timestamp: 1 };
+        for (again, kept) in [("alice", true), ("bob", false)] {
+            let profile = Profile::new();
+            let credentials = Arc::new(MemoryCredentials::default());
+            let mut st = load_state(&profile.0, credentials.clone());
+            let login = |st: &mut State, name: &str| {
+                let session = Session { name: name.into(), key: "k".into() };
+                let queue = save_session(&st.data_dir, st.credentials.as_ref(), &session).unwrap();
+                use_session(st, session, queue);
+            };
+            login(&mut st, "alice");
+            let state = Mutex::new(st);
+            scrobble_with(&state, &tokio::sync::Mutex::new(()), play.clone(), |_, _| {
+                std::future::ready(Err(ApiError(9, "Invalid session key".into()).into()))
+            })
+            .await;
+            let mut st = state.into_inner().unwrap();
+            assert!(st.session.is_none() && credentials.get(VAULT, &profile.0).is_none());
+            login(&mut st, again);
+            assert_eq!(st.queue, if kept { vec![play.clone()] } else { vec![] });
+        }
+    }
+
     #[test]
-    fn normalizes_and_filters_genre_tags() {
-        assert_eq!(normalize_genre("seen live", "hoyo-mix"), None);
-        assert_eq!(normalize_genre("japanese", "rokudenashi"), None);
-        assert_eq!(normalize_genre("jpop", "rokudenashi").as_deref(), Some("J-Pop"));
-        assert_eq!(normalize_genre("video game music", "hoyo-mix").as_deref(), Some("Video Game Music"));
-        assert_eq!(normalize_genre("rnb", "ghea indrawari").as_deref(), Some("R&B"));
+    fn a_login_is_saved_without_line_breaks_and_an_older_one_is_saved_again() {
+        use crate::scrobble_tests::{MemoryCredentials, Profile};
+        let profile = Profile::new();
+        let credentials = Arc::new(MemoryCredentials::default());
+        let loaded = || load_state(&profile.0, credentials.clone()).session.map(|s| (s.name.clone(), s.key.clone()));
+        let saved = || String::from_utf8(credentials.get(VAULT, &profile.0).unwrap()).unwrap();
+        let alice = Some(("alice".to_owned(), "k".to_owned()));
+        save_session(&profile.0, credentials.as_ref(), &Session { name: "alice".into(), key: "k".into() }).unwrap();
+        assert!(!saved().contains('\n'));
+        assert_eq!(loaded(), alice);
+        credentials.set(VAULT, &profile.0, b"alice\nk").unwrap();
+        assert_eq!(loaded(), alice);
+        assert!(!saved().contains('\n'));
+        assert_eq!(loaded(), alice);
+    }
+
+    #[test]
+    fn unmask_undoes_the_build_scripts_xor() {
+        let pad = [7u8, 200, 13, 99, 1, 42, 250, 0, 31];
+        let masked: Vec<u8> = b"abc\ndef12".iter().zip(&pad).map(|(a, b)| a ^ b).collect();
+        assert_eq!(unmask(&masked, &pad), Some(("abc".into(), "def12".into())));
+    }
+
+    #[test]
+    fn zero_duration_is_left_out() {
+        let zero = Scrobble { artist: "Artist".into(), track: "Track".into(), album: None, duration: Some(0), timestamp: 1 };
+        let normal = Scrobble { duration: Some(180), ..zero.clone() };
+        let fields = batch_fields(&[zero, normal]);
+        assert!(fields.iter().all(|(k, _)| k != "duration[0]"), "{fields:?}");
+        assert!(fields.iter().any(|(k, v)| k == "duration[1]" && v == "180"), "{fields:?}");
     }
 }

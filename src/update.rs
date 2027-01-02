@@ -11,7 +11,8 @@
 //! place of its own as it closes. A copy from the Linux .deb (a `deb.txt` beside the
 //! binary, in /usr/lib/ytm-rs) can't replace itself: it only says a new version is out
 //! ([`State::Available`]), and the new .deb installs over it. The Arch package (a
-//! `pacman.txt` there instead) does the same with the new package. The AppImage (an
+//! `pacman.txt` there instead) and the .rpm (an `rpm.txt`) do the same with the new
+//! package. The AppImage (an
 //! `appimage.txt` beside the binary inside it) downloads the new AppImage and puts it in
 //! place of the file it was started from (`$APPIMAGE`) as it closes. A Flatpak (which
 //! always has `/.flatpak-info`) only says so too, and is updated through Flatpak. Every platform has a portable build too (a
@@ -24,7 +25,7 @@
 //! process's id ([`start_after_exit`]) and waits for it to exit before going on.
 //!
 //! A download is checked against the SHA-256 GitHub's API gives for it before it's
-//! unpacked or run, as is one kept from an earlier check.
+//! unpacked or run, as is one kept from an earlier check. Without one it isn't installed.
 //!
 //! Release notes (the release's Markdown body) are kept per version: the one a check
 //! finds, and any other on request ([`Updater::notes`]), for the update dialog, the
@@ -32,16 +33,17 @@
 //!
 //! Two channels, both picked from the list of releases: stable takes the newest
 //! published release; nightly also takes the prereleases built from main every night
-//! there are new changes (tagged `v<version>-nightly.<date>`, see the release workflow),
-//! whichever is newer. A nightly build knows it is one from `YTM_NIGHTLY`, set when it
-//! was built. Switching back to stable from a nightly installs the latest stable
-//! release, though its version is lower.
+//! there are new changes (tagged `v<version>-nightly.<date>`, named after the version
+//! they lead up to; see .github/scripts/nightly-version.sh), whichever is newer. A
+//! nightly build knows its version from `YTM_VERSION`, set when it was built. Switching
+//! back to stable from a nightly installs the latest stable release, though its version
+//! is lower.
 //!
 //! Dev hooks: `YTM_UPDATE_FORCE=1` treats any build as installed; `YTM_UPDATE_AS=<ver>`
 //! pretends to be that version; `YTM_UPDATE_FLATPAK=1` (Linux) acts as a Flatpak;
 //! `YTM_UPDATE_DRYRUN=1` logs the install command
 //! instead of running it; `YTM_UPDATE_FEED=<url>` reads the release (or the list of
-//! releases) from there.
+//! releases) from there (its assets need a `digest`, as GitHub's have).
 //!
 //! GitHub's API allows 60 requests an hour without a token, shared by everyone on the
 //! same IP address (a VPN, a proxy, a carrier's NAT). `YTM_GITHUB_TOKEN` sends a token
@@ -58,9 +60,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
 
-const ALL_RELEASES: &str = "https://api.github.com/repos/grapedjuice/ytm-rs/releases";
-const BY_TAG: &str = "https://api.github.com/repos/grapedjuice/ytm-rs/releases/tags/v";
-pub const RELEASES: &str = "https://github.com/grapedjuice/ytm-rs/releases";
+const ALL_RELEASES: &str = "https://api.github.com/repos/grapedjuice/aeri/releases";
+const BY_TAG: &str = "https://api.github.com/repos/grapedjuice/aeri/releases/tags/v";
+pub const RELEASES: &str = "https://github.com/grapedjuice/aeri/releases";
 
 /// The first argument of the staged helper (see [`apply_main`]).
 const APPLY_FLAG: &str = "--apply-update";
@@ -83,7 +85,7 @@ pub enum State {
     /// `installer` is the setup exe, or for the portable build the new ytm-rs.exe.
     Ready { version: String, installer: PathBuf },
     /// A newer version is out, for a copy that can't install it itself (the .deb, the
-    /// Arch package, a Flatpak): `url` is its package (for a Flatpak, the release's page,
+    /// Arch package, the .rpm, a Flatpak): `url` is its package (for a Flatpak, the release's page,
     /// unused).
     Available { version: String, url: String },
     /// GitHub's API turned the check down for its rate limit, until then.
@@ -106,12 +108,16 @@ pub struct Updater {
 /// What a nightly's version has between the base version and its build number.
 const NIGHTLY: &str = "-nightly.";
 
-/// The version this was built as: a nightly build adds its build number.
+/// The version this was built as: the release workflow's (`YTM_VERSION`), which for a
+/// nightly is the version it leads up to with its build number
+/// (`0.4.1-nightly.20261126` from Cargo.toml's 0.4.0), or Cargo.toml's.
 pub fn build_version() -> String {
-    match option_env!("YTM_NIGHTLY").filter(|n| !n.is_empty()) {
-        Some(n) => format!("{}{NIGHTLY}{n}", env!("CARGO_PKG_VERSION")),
-        None => env!("CARGO_PKG_VERSION").to_owned(),
-    }
+    option_env!("YTM_VERSION").filter(|v| !v.is_empty()).unwrap_or(env!("CARGO_PKG_VERSION")).to_owned()
+}
+
+/// Whether the release workflow built this copy, a nightly included: only it sets `YTM_VERSION`.
+pub fn release_build() -> bool {
+    option_env!("YTM_VERSION").is_some_and(|v| !v.is_empty())
 }
 
 pub fn current_version() -> String {
@@ -121,6 +127,24 @@ pub fn current_version() -> String {
 /// Whether `version` is a nightly build's.
 pub fn is_nightly(version: &str) -> bool {
     version.contains(NIGHTLY)
+}
+
+/// Which update channel to use at launch: the saved one, unless this is a nightly build
+/// launched right after a stable one (replacing a stable package with a nightly leaves
+/// `update_channel` as `"stable"` from the old copy, which would offer a downgrade).
+/// In a Flatpak, Flatpak picks the version, so it's whichever this build is.
+pub fn launch_nightly(saved: Option<&str>, last_version: Option<&str>, current_version: &str, flatpak: bool) -> bool {
+    let current_nightly = is_nightly(current_version);
+    if flatpak {
+        return current_nightly;
+    }
+    let Some(saved_nightly) = saved.map(|v| v == "nightly") else {
+        return current_nightly;
+    };
+    if current_nightly && !saved_nightly && last_version.is_some_and(|v| !is_nightly(v)) {
+        return true;
+    }
+    saved_nightly
 }
 
 /// Whether this copy was installed by the installer (which leaves its uninstaller
@@ -154,6 +178,13 @@ pub fn deb() -> bool {
 pub fn pacman() -> bool {
     static PACMAN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *PACMAN.get_or_init(|| cfg!(target_os = "linux") && std::env::current_exe().ok().and_then(|e| Some(e.parent()?.join("pacman.txt").exists())).unwrap_or(false))
+}
+
+/// Whether this copy was installed from the .rpm, which marks it with `rpm.txt` beside
+/// the binary. Dnf or zypper owns it, so like the .deb it never replaces itself.
+pub fn rpm() -> bool {
+    static RPM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *RPM.get_or_init(|| cfg!(target_os = "linux") && std::env::current_exe().ok().and_then(|e| Some(e.parent()?.join("rpm.txt").exists())).unwrap_or(false))
 }
 
 /// Whether this copy runs from the AppImage, which marks it with `appimage.txt` beside
@@ -208,10 +239,10 @@ fn in_flatpak(info: &Path, pretend: bool) -> bool {
     pretend || info.is_file()
 }
 
-/// Whether a package manager owns this copy (the .deb, the Arch package or a Flatpak),
-/// or it's an AppImage with no file to replace: it only says a new version is out.
+/// Whether a package manager owns this copy (the .deb, the Arch package, the .rpm or a
+/// Flatpak), or it's an AppImage with no file to replace: it only says a new version is out.
 pub fn packaged() -> bool {
-    flatpak() || deb() || pacman() || (appimage() && appimage_file().is_none())
+    flatpak() || deb() || pacman() || rpm() || (appimage() && appimage_file().is_none())
 }
 
 /// What to do with the new version, for a copy a package manager owns. A Flatpak
@@ -221,6 +252,8 @@ pub fn package_step() -> &'static str {
         crate::tr!("window-package-flatpak")
     } else if pacman() {
         crate::tr!("window-package-instructions")
+    } else if rpm() {
+        crate::tr!("window-package-rpm")
     } else if appimage() {
         crate::tr!("window-package-appimage")
     } else {
@@ -229,7 +262,7 @@ pub fn package_step() -> &'static str {
 }
 
 /// On Linux, another copy installed the other way (one from install.sh beside the
-/// .deb's or the Arch package's, or the other way round), which would otherwise be left
+/// .deb's, the Arch package's or the .rpm's, or the other way round), which would otherwise be left
 /// behind: the menu and the `ytm-rs` command open the install.sh one. What it's from,
 /// and the command that removes it.
 pub fn other_copy() -> Option<(&'static str, &'static str)> {
@@ -243,55 +276,107 @@ pub fn other_copy() -> Option<(&'static str, &'static str)> {
     } else if !installed() {
         None
     } else if Path::new("/usr/lib/ytm-rs/deb.txt").exists() {
-        Some(("the .deb", "sudo apt remove ytm-rs"))
+        Some((crate::tr!("settings-another-copy-deb"), "sudo apt remove ytm-rs"))
+    } else if Path::new("/usr/lib/ytm-rs/pacman.txt").exists() {
+        Some((crate::tr!("settings-another-copy-arch"), "sudo pacman -R ytm-rs"))
     } else {
-        Path::new("/usr/lib/ytm-rs/pacman.txt").exists().then_some(("the Arch package", "sudo pacman -R ytm-rs"))
+        Path::new("/usr/lib/ytm-rs/rpm.txt").exists().then(|| (crate::tr!("settings-another-copy-rpm"), "sudo rpm -e ytm-rs"))
     }
 }
 
-/// A version as the .deb has it: a nightly (`0.3.0-nightly.20261111`) comes after its
-/// version there too (`0.3.0+nightly.20261111`).
+/// A version as the .deb's file name has it: a nightly (`0.4.1-nightly.20261126`) as
+/// `0.4.1+nightly.20261126`, the name copies before 0.4.1 look for. Inside, linux/deb.sh
+/// gives the package `0.4.1~nightly.20261126`, which dpkg puts before 0.4.1.
 pub fn deb_version(version: &str) -> String {
     version.replacen(NIGHTLY, "+nightly.", 1)
 }
 
-/// The Arch package's file, as linux/arch.sh builds it: pkgver can't have a hyphen, so
-/// a nightly (`0.3.0-nightly.20261111`) is `0.3.0.nightly.20261111`, which pacman puts
-/// after its version too.
-fn pacman_package(version: &str, arch: &str) -> String {
-    format!("ytm-rs-{}-1-{arch}.pkg.tar.zst", version.replace('-', "."))
+/// The Arch package's file, as linux/arch.sh names it: a nightly
+/// (`0.4.1-nightly.20261126`) as `0.4.1.nightly.20261126`, the name copies before 0.4.1
+/// look for. Inside, its pkgver is `0.4.1nightly.20261126`, which pacman puts before 0.4.1.
+fn pacman_package(app: &str, version: &str, arch: &str) -> String {
+    format!("{app}-{}-1-{arch}.pkg.tar.zst", version.replace('-', "."))
+}
+
+/// The .rpm's file, as linux/rpm.sh names it: a nightly (`0.4.1-nightly.20261126`) as
+/// `0.4.1.nightly.20261126`, as the Arch package's. Inside, its version is
+/// `0.4.1~nightly.20261126`, which rpm puts before 0.4.1.
+fn rpm_package(app: &str, version: &str, arch: &str) -> String {
+    format!("{app}-{}-1.{arch}.rpm", version.replace('-', "."))
 }
 
 /// The `.app` bundle a binary is in (`X.app/Contents/MacOS/ytm-rs`).
-fn bundle_of(exe: &Path) -> Option<&Path> {
+pub(crate) fn bundle_of(exe: &Path) -> Option<&Path> {
     exe.ancestors().nth(3).filter(|a| a.extension().is_some_and(|x| x == "app"))
 }
 
-/// The release asset this copy updates from.
-fn asset_name(version: &str) -> String {
-    let portable = portable_dir().is_some();
-    let arch = std::env::consts::ARCH;
-    if cfg!(target_os = "linux") && pacman() {
-        return pacman_package(version, arch);
+/// What a release's files start with: the app's name, and the one it had before, which is
+/// all that releases from then have. Copies from then look for the old one, so each file
+/// is published under both (.github/scripts/release-files.sh).
+const ASSET_APPS: [&str; 2] = ["aeri", "ytm-rs"];
+
+/// How this copy was installed, which decides the file it updates from.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Kind {
+    /// The setup exe, the disk image or install.sh.
+    Installed,
+    Portable,
+    Deb,
+    Pacman,
+    Rpm,
+    AppImage,
+}
+
+fn kind() -> Kind {
+    let linux = cfg!(target_os = "linux");
+    if linux && pacman() {
+        Kind::Pacman
+    } else if linux && rpm() {
+        Kind::Rpm
+    } else if linux && appimage() {
+        Kind::AppImage
+    } else if linux && deb() {
+        Kind::Deb
+    } else if portable_dir().is_some() {
+        Kind::Portable
+    } else {
+        Kind::Installed
     }
-    if cfg!(target_os = "linux") && appimage() {
-        return format!("ytm-rs-{version}-linux-{arch}.AppImage");
+}
+
+/// The release asset a copy updates from, by the name `app` (one of `ASSET_APPS`).
+fn asset_name(app: &str, kind: Kind, version: &str, os: &str, arch: &str) -> String {
+    match kind {
+        Kind::Pacman => return pacman_package(app, version, arch),
+        Kind::Rpm => return rpm_package(app, version, arch),
+        Kind::AppImage => return format!("{app}-{version}-linux-{arch}.AppImage"),
+        Kind::Deb => {
+            let arch = if arch == "x86_64" { "amd64" } else if arch == "aarch64" { "arm64" } else { arch };
+            return format!("{app}_{}_{arch}.deb", deb_version(version));
+        }
+        Kind::Installed | Kind::Portable => {}
     }
-    if cfg!(target_os = "linux") && deb() {
-        let arch = if arch == "x86_64" { "amd64" } else if arch == "aarch64" { "arm64" } else { arch };
-        return format!("ytm-rs_{}_{arch}.deb", deb_version(version));
-    }
-    if cfg!(target_os = "linux") {
+    let portable = kind == Kind::Portable;
+    if os == "linux" {
         let kind = if portable { "portable-" } else { "" };
-        return format!("ytm-rs-{kind}{version}-linux-{arch}.tar.gz");
+        return format!("{app}-{kind}{version}-linux-{arch}.tar.gz");
     }
     // ARM64 Windows builds have their own assets; x64 keeps the original names.
-    let (suffix, setup) = if cfg!(target_os = "macos") {
+    let (suffix, setup) = if os == "macos" {
         (format!("-macos-{arch}"), "dmg")
     } else {
-        (if cfg!(target_arch = "aarch64") { "-arm64" } else { "" }.to_owned(), "exe")
+        (if arch == "aarch64" { "-arm64" } else { "" }.to_owned(), "exe")
     };
-    if portable { format!("ytm-rs-portable-{version}{suffix}.zip") } else { format!("ytm-rs-setup-{version}{suffix}.{setup}") }
+    if portable { format!("{app}-portable-{version}{suffix}.zip") } else { format!("{app}-setup-{version}{suffix}.{setup}") }
+}
+
+/// The asset of `release` a copy updates from, by the app's name or else its old one.
+fn find_asset<'a>(release: &'a serde_json::Value, kind: Kind, version: &str, os: &str, arch: &str) -> Option<&'a serde_json::Value> {
+    let assets = release["assets"].as_array()?;
+    ASSET_APPS.iter().find_map(|app| {
+        let want = asset_name(app, kind, version, os, arch);
+        assets.iter().find(|a| a["name"] == want.as_str())
+    })
 }
 
 /// The portable build's folder: the download ships a `portable.txt` beside the exe
@@ -446,8 +531,12 @@ fn spawn(cmd: &mut Command) -> bool {
 }
 
 /// `a` is newer than `b` (dotted numeric versions, a leading "v" ignored). A nightly
-/// (`0.2.34-nightly.20261110`) is built from main after that version's release, so it's
-/// newer than the release and older than the next one.
+/// (`0.4.1-nightly.20261126`) is named after the version it leads up to, so it's older
+/// than that release and newer than any lower version; nightlies of a version go by
+/// build. Nightlies before 0.4.1 were named after the release before them
+/// (`0.4.0-nightly.20261125`, built after 0.4.0), so they count as before it now:
+/// only copies from before this run them, and they go on to the newer names
+/// (`0.4.1-nightly.*` is newer than them by the old order too).
 ///
 /// 2.0.x was a joke between 0.3.4 and 0.4.0, so it counts as 0.3.4.x: 2.0.2
 /// and the 2.0.3 that brings it back go on to 0.4.0, and nothing goes back to them.
@@ -472,7 +561,7 @@ pub fn newer(a: &str, b: &str) -> bool {
     match cmp(&a.0, &b.0) {
         Ordering::Equal => match (a.1, b.1) {
             (Some(x), Some(y)) => cmp(&x, &y).is_gt(),
-            (Some(_), None) => true,
+            (None, Some(_)) => true,
             _ => false,
         },
         o => o.is_gt(),
@@ -573,9 +662,10 @@ impl Updater {
         None
     }
 
-    /// How many times ytm-rs has been downloaded: every release asset's GitHub download
-    /// count added up (installers, plus the copies the updater fetched). Fetched in the
-    /// background the first time it's asked for; `None` until it arrives.
+    /// How many times the app has been downloaded: every release asset's GitHub download
+    /// count added up (installers, plus the copies the updater fetched). A file published
+    /// under both names (`ASSET_APPS`) has a count for each, so none counts twice. Fetched in
+    /// the background the first time it's asked for; `None` until it arrives.
     pub fn downloads(&self) -> Option<u64> {
         {
             let mut d = self.downloads.lock().unwrap();
@@ -671,21 +761,24 @@ impl Updater {
             return Ok(State::Available { url: format!("{RELEASES}/tag/{tag}"), version });
         }
         let portable = portable_dir().is_some();
-        let want = asset_name(&version);
+        let (kind, os, arch) = (kind(), std::env::consts::OS, std::env::consts::ARCH);
         // A release published before its installer was built: nothing to install
         // yet, so this isn't an error. The next check picks it up.
-        let Some(asset) = release["assets"].as_array().and_then(|a| a.iter().find(|x| x["name"] == want.as_str())) else {
-            log::info!("update: release {tag} has no {want} yet");
+        let Some(asset) = find_asset(&release, kind, &version, os, arch) else {
+            log::info!("update: release {tag} has no {} yet", asset_name(ASSET_APPS[0], kind, &version, os, arch));
             return Ok(State::UpToDate);
         };
+        let want = asset["name"].as_str().unwrap_or_default();
         let url = asset["browser_download_url"].as_str().ok_or_else(|| anyhow::anyhow!("asset has no URL"))?;
         if packaged() {
             log::info!("update: {version} is out");
             return Ok(State::Available { version, url: url.to_owned() });
         }
+        // Nothing is installed that can't be checked, so without a hash it isn't downloaded.
+        let sum = asset_sha256(asset).ok_or_else(|| anyhow::anyhow!("release {tag} gives no SHA-256 for {want}"))?;
         let size = asset["size"].as_u64().unwrap_or(0);
         std::fs::create_dir_all(&self.dir)?;
-        let path = self.dir.join(&want);
+        let path = self.dir.join(want);
         if std::fs::metadata(&path).map(|m| m.len()).ok() != Some(size) || size == 0 {
             log::info!("update: downloading {version} ({size} bytes)");
             self.set(State::Downloading { version: version.clone(), percent: 0 });
@@ -713,15 +806,10 @@ impl Updater {
         }
         // Against the hash GitHub's API gives for the asset, a download kept from an
         // earlier check too: the right size doesn't say the file is the release's.
-        match asset_sha256(asset) {
-            Some(sum) => {
-                let got = file_sha256(&path)?;
-                if got != sum {
-                    let _ = std::fs::remove_file(&path);
-                    anyhow::bail!("{want}'s SHA-256 is {got}, not {sum}");
-                }
-            }
-            None => log::warn!("update: release {tag} gives no SHA-256 for {want}, so it isn't checked"),
+        let got = file_sha256(&path)?;
+        if got != sum {
+            let _ = std::fs::remove_file(&path);
+            anyhow::bail!("{want}'s SHA-256 is {got}, not {sum}");
         }
         // Old downloads are no longer needed.
         if let Ok(rd) = std::fs::read_dir(&self.dir) {
@@ -1045,12 +1133,12 @@ fn rate_limit_wait(status: reqwest::StatusCode, headers: &reqwest::header::Heade
 }
 
 fn client() -> anyhow::Result<reqwest::Client> {
-    Ok(crate::proxy::apply(reqwest::Client::builder()).user_agent(concat!("ytm-rs/", env!("CARGO_PKG_VERSION"))).connect_timeout(std::time::Duration::from_secs(10)).read_timeout(std::time::Duration::from_secs(30)).build()?)
+    Ok(crate::proxy::apply(reqwest::Client::builder()).user_agent(concat!("Aeri/", env!("CARGO_PKG_VERSION"))).connect_timeout(std::time::Duration::from_secs(10)).read_timeout(std::time::Duration::from_secs(30)).build()?)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{asset_sha256, deb_version, file_sha256, in_flatpak, newer, pacman_package, pick_release, rate_limit_wait, wanted};
+    use super::{ASSET_APPS, Kind, asset_name, asset_sha256, deb_version, file_sha256, find_asset, in_flatpak, launch_nightly, newer, pacman_package, pick_release, rate_limit_wait, rpm_package, wanted};
     use reqwest::{StatusCode, header::HeaderMap};
     use serde_json::json;
     use std::time::{Duration, UNIX_EPOCH};
@@ -1104,19 +1192,90 @@ name=io.github.grapedjuice.ytm-rs
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// The .deb's file name, which copies before 0.4.1 look for too (the version in it,
+    /// `~nightly`, is linux/deb.sh's).
     #[test]
     fn deb_versions() {
-        assert_eq!(deb_version("0.3.0"), "0.3.0");
-        assert_eq!(deb_version("0.3.0-nightly.20261111"), "0.3.0+nightly.20261111");
-        assert_eq!(deb_version("0.3.0-nightly.20261111.2"), "0.3.0+nightly.20261111.2");
+        assert_eq!(deb_version("0.4.1"), "0.4.1");
+        assert_eq!(deb_version("0.4.1-nightly.20261126"), "0.4.1+nightly.20261126");
+        assert_eq!(deb_version("0.4.1-nightly.20261126.2"), "0.4.1+nightly.20261126.2");
     }
 
-    /// The names makepkg gives linux/arch.sh's package, which the Arch copy looks for.
+    /// The names linux/arch.sh gives its package, which the Arch copy looks for, as do
+    /// copies before 0.4.1 (the pkgver in it, `0.4.1nightly.*`, is arch.sh's).
     #[test]
     fn pacman_packages() {
-        assert_eq!(pacman_package("0.3.0", "x86_64"), "ytm-rs-0.3.0-1-x86_64.pkg.tar.zst");
-        assert_eq!(pacman_package("0.3.0-nightly.20261111", "x86_64"), "ytm-rs-0.3.0.nightly.20261111-1-x86_64.pkg.tar.zst");
-        assert_eq!(pacman_package("0.3.0-nightly.20261111.2", "x86_64"), "ytm-rs-0.3.0.nightly.20261111.2-1-x86_64.pkg.tar.zst");
+        assert_eq!(pacman_package("ytm-rs", "0.4.1", "x86_64"), "ytm-rs-0.4.1-1-x86_64.pkg.tar.zst");
+        assert_eq!(pacman_package("ytm-rs", "0.4.1-nightly.20261126", "x86_64"), "ytm-rs-0.4.1.nightly.20261126-1-x86_64.pkg.tar.zst");
+        assert_eq!(pacman_package("ytm-rs", "0.4.1-nightly.20261126.2", "x86_64"), "ytm-rs-0.4.1.nightly.20261126.2-1-x86_64.pkg.tar.zst");
+    }
+
+    /// The names linux/rpm.sh gives the .rpm, which the rpm copy looks for (the version
+    /// in it, `0.4.1~nightly.*`, is rpm.sh's).
+    #[test]
+    fn rpm_packages() {
+        assert_eq!(rpm_package("ytm-rs", "0.4.1", "x86_64"), "ytm-rs-0.4.1-1.x86_64.rpm");
+        assert_eq!(rpm_package("ytm-rs", "0.4.1-nightly.20261126", "x86_64"), "ytm-rs-0.4.1.nightly.20261126-1.x86_64.rpm");
+        assert_eq!(rpm_package("ytm-rs", "0.4.1-nightly.20261126.2", "x86_64"), "ytm-rs-0.4.1.nightly.20261126.2-1.x86_64.rpm");
+    }
+
+    /// Every file a release has, as copies from before the app was renamed look for it, for
+    /// a release and a nightly: those must never change.
+    const OLD_NAMES: [(Kind, &str, &str, &str, &str); 14] = [
+        (Kind::Installed, "windows", "x86_64", "ytm-rs-setup-0.4.1.exe", "ytm-rs-setup-0.4.1-nightly.20261126.exe"),
+        (Kind::Installed, "windows", "aarch64", "ytm-rs-setup-0.4.1-arm64.exe", "ytm-rs-setup-0.4.1-nightly.20261126-arm64.exe"),
+        (Kind::Portable, "windows", "x86_64", "ytm-rs-portable-0.4.1.zip", "ytm-rs-portable-0.4.1-nightly.20261126.zip"),
+        (Kind::Portable, "windows", "aarch64", "ytm-rs-portable-0.4.1-arm64.zip", "ytm-rs-portable-0.4.1-nightly.20261126-arm64.zip"),
+        (Kind::Installed, "macos", "aarch64", "ytm-rs-setup-0.4.1-macos-aarch64.dmg", "ytm-rs-setup-0.4.1-nightly.20261126-macos-aarch64.dmg"),
+        (Kind::Installed, "macos", "x86_64", "ytm-rs-setup-0.4.1-macos-x86_64.dmg", "ytm-rs-setup-0.4.1-nightly.20261126-macos-x86_64.dmg"),
+        (Kind::Portable, "macos", "aarch64", "ytm-rs-portable-0.4.1-macos-aarch64.zip", "ytm-rs-portable-0.4.1-nightly.20261126-macos-aarch64.zip"),
+        (Kind::Portable, "macos", "x86_64", "ytm-rs-portable-0.4.1-macos-x86_64.zip", "ytm-rs-portable-0.4.1-nightly.20261126-macos-x86_64.zip"),
+        (Kind::Installed, "linux", "x86_64", "ytm-rs-0.4.1-linux-x86_64.tar.gz", "ytm-rs-0.4.1-nightly.20261126-linux-x86_64.tar.gz"),
+        (Kind::Portable, "linux", "x86_64", "ytm-rs-portable-0.4.1-linux-x86_64.tar.gz", "ytm-rs-portable-0.4.1-nightly.20261126-linux-x86_64.tar.gz"),
+        (Kind::AppImage, "linux", "x86_64", "ytm-rs-0.4.1-linux-x86_64.AppImage", "ytm-rs-0.4.1-nightly.20261126-linux-x86_64.AppImage"),
+        (Kind::Deb, "linux", "x86_64", "ytm-rs_0.4.1_amd64.deb", "ytm-rs_0.4.1+nightly.20261126_amd64.deb"),
+        (Kind::Pacman, "linux", "x86_64", "ytm-rs-0.4.1-1-x86_64.pkg.tar.zst", "ytm-rs-0.4.1.nightly.20261126-1-x86_64.pkg.tar.zst"),
+        (Kind::Rpm, "linux", "x86_64", "ytm-rs-0.4.1-1.x86_64.rpm", "ytm-rs-0.4.1.nightly.20261126-1.x86_64.rpm"),
+    ];
+
+    #[test]
+    fn the_old_file_names_stay() {
+        for (kind, os, arch, stable, nightly) in OLD_NAMES {
+            assert_eq!(asset_name("ytm-rs", kind, "0.4.1", os, arch), stable);
+            assert_eq!(asset_name("ytm-rs", kind, "0.4.1-nightly.20261126", os, arch), nightly);
+        }
+    }
+
+    #[test]
+    fn appimage_asset_name_uses_aarch64() {
+        assert_eq!(asset_name("aeri", Kind::AppImage, "0.5.1", "linux", "aarch64"), "aeri-0.5.1-linux-aarch64.AppImage");
+        assert_eq!(
+            asset_name("aeri", Kind::AppImage, "0.5.1-nightly.20261226", "linux", "aarch64"),
+            "aeri-0.5.1-nightly.20261226-linux-aarch64.AppImage"
+        );
+    }
+
+    /// The app's own name first, and the old one where a release has no other.
+    #[test]
+    fn a_release_is_read_by_either_name() {
+        let release = |names: &[&str]| json!({ "assets": names.iter().map(|n| json!({ "name": n })).collect::<Vec<_>>() });
+        let old: Vec<&str> = OLD_NAMES.iter().flat_map(|n| [n.3, n.4]).collect();
+        let new: Vec<String> = old.iter().map(|n| n.replacen("ytm-rs", "aeri", 1)).collect();
+        let new: Vec<&str> = new.iter().map(String::as_str).collect();
+        let (before, both) = (release(&old), release(&[old.clone(), new.clone()].concat()));
+        assert_eq!(ASSET_APPS, ["aeri", "ytm-rs"]);
+        for (kind, os, arch, stable, nightly) in OLD_NAMES {
+            for (version, name) in [("0.4.1", stable), ("0.4.1-nightly.20261126", nightly)] {
+                let found = |r: &serde_json::Value| find_asset(r, kind, version, os, arch).map(|a| a["name"].as_str().unwrap().to_owned());
+                assert_eq!(found(&before).as_deref(), Some(name));
+                assert_eq!(found(&both), Some(name.replacen("ytm-rs", "aeri", 1)));
+                assert_eq!(found(&release(&new)), Some(name.replacen("ytm-rs", "aeri", 1)));
+                // Never another kind's, nor another version's.
+                let others: Vec<&str> = old.iter().copied().filter(|n| *n != name).collect();
+                assert_eq!(found(&release(&others)), None);
+            }
+        }
+        assert!(find_asset(&json!({}), Kind::Deb, "0.4.1", "linux", "x86_64").is_none());
     }
 
     #[test]
@@ -1131,32 +1290,234 @@ name=io.github.grapedjuice.ytm-rs
 
     #[test]
     fn nightly_order() {
-        // After its version's release, before the next one.
-        assert!(newer("v0.2.34-nightly.20261110", "0.2.34"));
-        assert!(!newer("v0.2.34", "0.2.34-nightly.20261110"));
-        assert!(newer("v0.2.35", "0.2.34-nightly.20261110"));
-        assert!(!newer("v0.2.34-nightly.20261110", "0.2.35"));
+        // Before the version it leads up to, after the one before.
+        assert!(newer("v0.4.1-nightly.20261126", "0.4.0"));
+        assert!(!newer("v0.4.0", "0.4.1-nightly.20261126"));
+        assert!(newer("v0.4.1", "0.4.1-nightly.20261126"));
+        assert!(!newer("v0.4.1-nightly.20261126", "0.4.1"));
+        assert!(newer("v0.4.1", "0.4.1-nightly.20261126.3"));
         // By build, then a second build the same day.
-        assert!(newer("v0.2.34-nightly.20261111", "0.2.34-nightly.20261110"));
-        assert!(newer("v0.2.34-nightly.20261110.2", "0.2.34-nightly.20261110"));
-        assert!(!newer("v0.2.34-nightly.20261110", "0.2.34-nightly.20261110"));
-        assert!(newer("v0.2.35-nightly.20261101", "0.2.34-nightly.20261130"));
+        assert!(newer("v0.4.1-nightly.20261127", "0.4.1-nightly.20261126"));
+        assert!(newer("v0.4.1-nightly.20261126.2", "0.4.1-nightly.20261126"));
+        assert!(newer("v0.4.1-nightly.20261126.10", "0.4.1-nightly.20261126.9"));
+        assert!(newer("v0.4.1-nightly.20261127", "0.4.1-nightly.20261126.2"));
+        assert!(!newer("v0.4.1-nightly.20261126", "0.4.1-nightly.20261126"));
+        assert!(!newer("v0.4.1-nightly.20261126", "0.4.1-nightly.20261126.2"));
+        // A higher version's nightly is newer, whatever the dates.
+        assert!(newer("v0.5.0-nightly.20261101", "0.4.1-nightly.20261130"));
+        assert!(newer("v0.5.0-nightly.20261101", "0.4.1"));
+        assert!(!newer("v0.4.1", "0.5.0-nightly.20261101"));
+        // The old naming (after 0.4.0) counts as before 0.4.0 now, and before any newly named one.
+        assert!(newer("v0.4.1-nightly.20261126", "0.4.0-nightly.20261126"));
+        assert!(newer("v0.4.0", "0.4.0-nightly.20261126"));
+    }
+
+    /// 2.0.x counts as 0.3.4.x: 2.0.2 and 2.0.3 go on to 0.4.x and its nightlies, and
+    /// nothing goes back to them.
+    #[test]
+    fn two_point_oh() {
+        for v in ["2.0.2", "2.0.3", "2.0.2-nightly.20261124"] {
+            for later in ["v0.4.0", "v0.4.1-nightly.20261126", "v0.4.1", "v0.5.0-nightly.20261201"] {
+                assert!(newer(later, v), "{later} over {v}");
+                assert!(!newer(&format!("v{v}"), later.trim_start_matches('v')), "{v} over {later}");
+            }
+        }
+        assert!(newer("v2.0.3", "2.0.2"));
+        assert!(newer("v2.0.2", "0.3.4"));
+        assert!(wanted("v0.4.1-nightly.20261126", "2.0.2", true));
+        assert!(wanted("v0.4.0", "2.0.3", false));
+        assert!(!wanted("v2.0.3", "0.4.1-nightly.20261126", true));
+    }
+
+    fn release(tag: &str, prerelease: bool) -> serde_json::Value {
+        json!({ "tag_name": tag, "prerelease": prerelease, "draft": false })
+    }
+
+    /// What the feed would list, newest first: `extra`, then the releases up to now, with
+    /// nightlies of the old naming, a test build and a draft.
+    fn feed(extra: &[serde_json::Value]) -> serde_json::Value {
+        let mut list = extra.to_vec();
+        list.extend([
+            release("test-wayland-tray-1", true),
+            json!({ "tag_name": "v9.9.9", "prerelease": false, "draft": true }),
+            release("v0.4.0-nightly.20261126", true),
+            release("v0.4.0-nightly.20261125", true),
+            release("v0.4.0", false),
+            release("v2.0.3", false),
+            release("v2.0.2-nightly.20261124", true),
+            release("v2.0.2", false),
+            release("v0.3.4-nightly.20261122", true),
+            release("v0.3.4", false),
+        ]);
+        serde_json::Value::Array(list)
+    }
+
+    /// The release a copy on `current` would install from `feed`, if any.
+    fn update(feed: &serde_json::Value, current: &str, nightly: bool) -> Option<String> {
+        let tag = pick_release(feed.clone(), nightly)?["tag_name"].as_str()?.to_owned();
+        wanted(&tag, current, nightly).then_some(tag)
     }
 
     #[test]
     fn channels() {
-        let r = |tag: &str, pre: bool| json!({ "tag_name": tag, "prerelease": pre, "draft": false });
-        let list = json!([r("test-wayland-tray-1", true), r("v0.2.34-nightly.20261110", true), r("v0.2.34", false), r("v0.2.33", false)]);
-        let tag = |nightly| pick_release(list.clone(), nightly).unwrap()["tag_name"].as_str().unwrap().to_owned();
-        assert_eq!(tag(false), "v0.2.34");
-        assert_eq!(tag(true), "v0.2.34-nightly.20261110");
-        // A stable release after the nightly wins on the nightly channel too.
-        let list = json!([r("v0.2.35", false), r("v0.2.34-nightly.20261110", true)]);
-        assert_eq!(pick_release(list, true).unwrap()["tag_name"], "v0.2.35");
-        // Back on stable from a nightly: the stable release, though older.
-        assert!(wanted("v0.2.34", "0.2.34-nightly.20261110", false));
-        assert!(!wanted("v0.2.34", "0.2.34-nightly.20261110", true));
-        assert!(!wanted("v0.2.34", "0.2.34", false));
-        assert!(wanted("v0.2.34-nightly.20261111", "0.2.34-nightly.20261110", true));
+        let none = feed(&[]);
+        // Stable never offers a nightly, a test build or a draft, nor goes back to 2.0.x.
+        assert_eq!(pick_release(none.clone(), false).unwrap()["tag_name"], "v0.4.0");
+        assert_eq!(update(&none, "0.4.0", false), None);
+        // Until the first newly named nightly, the nightly channel has nothing over 0.4.0.
+        assert_eq!(update(&none, "0.4.0", true), None);
+
+        let one = feed(&[release("v0.4.1-nightly.20261127", true)]);
+        assert_eq!(update(&one, "0.4.0", false), None);
+        assert_eq!(update(&one, "0.4.0", true).as_deref(), Some("v0.4.1-nightly.20261127"));
+        // From the old naming.
+        assert_eq!(update(&one, "0.4.0-nightly.20261126", true).as_deref(), Some("v0.4.1-nightly.20261127"));
+        assert_eq!(update(&one, "0.4.1-nightly.20261127", true), None);
+
+        // A later day, and a second build the same day.
+        let two = feed(&[release("v0.4.1-nightly.20261128", true), release("v0.4.1-nightly.20261127", true)]);
+        assert_eq!(update(&two, "0.4.1-nightly.20261127", true).as_deref(), Some("v0.4.1-nightly.20261128"));
+        let same_day = feed(&[release("v0.4.1-nightly.20261127.2", true), release("v0.4.1-nightly.20261127", true)]);
+        assert_eq!(update(&same_day, "0.4.1-nightly.20261127", true).as_deref(), Some("v0.4.1-nightly.20261127.2"));
+        assert_eq!(update(&same_day, "0.4.1-nightly.20261127.2", true), None);
+
+        // 0.4.1 is released: nightly users get it, over its own nightlies still listed.
+        let released = feed(&[release("v0.4.1", false), release("v0.4.1-nightly.20261128", true), release("v0.4.1-nightly.20261127", true)]);
+        assert_eq!(pick_release(released.clone(), true).unwrap()["tag_name"], "v0.4.1");
+        assert_eq!(update(&released, "0.4.1-nightly.20261128", true).as_deref(), Some("v0.4.1"));
+        assert_eq!(update(&released, "0.4.1", true), None);
+        assert_eq!(update(&released, "0.4.0", false).as_deref(), Some("v0.4.1"));
+        // And then the next patch's nightlies.
+        let next = feed(&[release("v0.4.2-nightly.20261130", true), release("v0.4.1", false), release("v0.4.1-nightly.20261128", true)]);
+        assert_eq!(update(&next, "0.4.1", true).as_deref(), Some("v0.4.2-nightly.20261130"));
+        assert_eq!(update(&next, "0.4.1-nightly.20261128", true).as_deref(), Some("v0.4.2-nightly.20261130"));
+        assert_eq!(update(&next, "0.4.1", false), None);
+
+        // Bumped by hand to 0.5.0: its nightlies go after 0.4.1's.
+        let minor = feed(&[release("v0.5.0-nightly.20261201", true), release("v0.4.1-nightly.20261130", true)]);
+        assert_eq!(update(&minor, "0.4.1-nightly.20261130", true).as_deref(), Some("v0.5.0-nightly.20261201"));
+        let minor_out = feed(&[release("v0.5.0", false), release("v0.5.0-nightly.20261201", true)]);
+        assert_eq!(update(&minor_out, "0.5.0-nightly.20261201", true).as_deref(), Some("v0.5.0"));
+        assert_eq!(update(&minor_out, "0.4.1-nightly.20261130", true).as_deref(), Some("v0.5.0"));
+
+        // Never back from a newly named nightly to 0.4.0 or an old-named one.
+        assert_eq!(update(&none, "0.4.1-nightly.20261127", true), None);
+        assert!(!wanted("v0.4.0-nightly.20261126", "0.4.1-nightly.20261127", true));
+        assert!(!wanted("v0.4.0", "0.4.1-nightly.20261127", true));
+    }
+
+    /// Back on stable from a nightly: the latest stable release, though older, once.
+    #[test]
+    fn nightly_back_to_stable() {
+        let f = feed(&[release("v0.4.1-nightly.20261127", true)]);
+        assert_eq!(update(&f, "0.4.1-nightly.20261127", false).as_deref(), Some("v0.4.0"));
+        // Then stays there: no loop between them.
+        assert_eq!(update(&f, "0.4.0", false), None);
+        // An old-named nightly too.
+        assert_eq!(update(&f, "0.4.0-nightly.20261126", false).as_deref(), Some("v0.4.0"));
+        // Once its version is out, that's the one.
+        let released = feed(&[release("v0.4.1", false), release("v0.4.1-nightly.20261127", true)]);
+        assert_eq!(update(&released, "0.4.1-nightly.20261127", false).as_deref(), Some("v0.4.1"));
+        assert_eq!(update(&released, "0.4.1", false), None);
+    }
+
+    #[test]
+    fn launch_channel_after_manual_nightly_install() {
+        // Fresh installs follow the build's own channel.
+        assert!(!launch_nightly(None, None, "0.4.1", false));
+        assert!(launch_nightly(None, None, "0.4.2-nightly.20261209", false));
+
+        // Replacing a stable package with a nightly: the old copy saved "stable", so stay on nightly.
+        assert!(launch_nightly(Some("stable"), Some("0.4.1"), "0.4.2-nightly.20261209", false));
+
+        // Explicitly switching from nightly back to stable in Settings stays stable across relaunch.
+        assert!(!launch_nightly(Some("stable"), Some("0.4.2-nightly.20261209"), "0.4.2-nightly.20261209", false));
+
+        // Explicitly switching from stable to nightly in Settings stays nightly across relaunch.
+        assert!(launch_nightly(Some("nightly"), Some("0.4.1"), "0.4.1", false));
+
+        // A nightly user updated to a stable release stays on nightly for the next nightly.
+        assert!(launch_nightly(Some("nightly"), Some("0.4.1-nightly.20261128"), "0.4.1", false));
+
+        // Flatpak always follows the installed build.
+        assert!(!launch_nightly(Some("nightly"), Some("0.4.1"), "0.4.1", true));
+        assert!(launch_nightly(Some("stable"), Some("0.4.2-nightly.20261209"), "0.4.2-nightly.20261209", true));
+    }
+
+    /// The updater as copies up to now have it (the order before nightlies were named
+    /// after the next version): what they install from the feed now.
+    mod before {
+        use super::super::{NIGHTLY, is_nightly};
+        use super::{feed, release};
+        use std::cmp::Ordering;
+
+        fn newer(a: &str, b: &str) -> bool {
+            let nums = |s: &str| s.split('.').map(|p| p.parse::<u64>().unwrap_or(0)).collect::<Vec<_>>();
+            let base = |s: &str| match nums(s).as_slice() {
+                [2, 0, rest @ ..] => [0, 3, 4].iter().chain(rest).copied().collect(),
+                n => n.to_vec(),
+            };
+            let parse = |v: &str| {
+                let v = v.trim_start_matches('v');
+                match v.split_once(NIGHTLY) {
+                    Some((b, build)) => (base(b), Some(nums(build))),
+                    None => (base(v), None),
+                }
+            };
+            let cmp = |a: &[u64], b: &[u64]| {
+                (0..a.len().max(b.len())).map(|i| a.get(i).copied().unwrap_or(0).cmp(&b.get(i).copied().unwrap_or(0))).find(|o| o.is_ne()).unwrap_or(Ordering::Equal)
+            };
+            let (a, b) = (parse(a), parse(b));
+            match cmp(&a.0, &b.0) {
+                Ordering::Equal => match (a.1, b.1) {
+                    (Some(x), Some(y)) => cmp(&x, &y).is_gt(),
+                    (Some(_), None) => true,
+                    _ => false,
+                },
+                o => o.is_gt(),
+            }
+        }
+
+        fn pick_release(feed: serde_json::Value, nightly: bool) -> Option<serde_json::Value> {
+            let serde_json::Value::Array(list) = feed else { return Some(feed) };
+            let tag = |r: &serde_json::Value| r["tag_name"].as_str().unwrap_or_default().to_owned();
+            list.into_iter()
+                .filter(|r| !r["draft"].as_bool().unwrap_or(false))
+                .filter(|r| if r["prerelease"].as_bool().unwrap_or(false) { nightly && is_nightly(&tag(r)) } else { true })
+                .reduce(|best, r| if newer(&tag(&r), &tag(&best)) { r } else { best })
+        }
+
+        fn wanted(tag: &str, current: &str, nightly: bool) -> bool {
+            newer(tag, current) || (!nightly && is_nightly(current) && !is_nightly(tag) && !tag.is_empty() && tag.trim_start_matches('v') != current)
+        }
+
+        fn update(feed: &serde_json::Value, current: &str, nightly: bool) -> Option<String> {
+            let tag = pick_release(feed.clone(), nightly)?["tag_name"].as_str()?.to_owned();
+            wanted(&tag, current, nightly).then_some(tag)
+        }
+
+        #[test]
+        fn copies_from_before_go_on_to_the_new_names() {
+            let one = feed(&[release("v0.4.1-nightly.20261127", true)]);
+            // On an old-named nightly, or on 0.4.0 with the nightly channel picked.
+            assert_eq!(update(&one, "0.4.0-nightly.20261126", true).as_deref(), Some("v0.4.1-nightly.20261127"));
+            assert_eq!(update(&one, "0.4.0-nightly.20261125", true).as_deref(), Some("v0.4.1-nightly.20261127"));
+            assert_eq!(update(&one, "0.4.0", true).as_deref(), Some("v0.4.1-nightly.20261127"));
+            // Stable: still nothing but 0.4.0, and an old-named nightly switched to stable gets it.
+            assert_eq!(update(&one, "0.4.0", false), None);
+            assert_eq!(update(&one, "0.4.0-nightly.20261126", false).as_deref(), Some("v0.4.0"));
+            // From 2.0.2 and 2.0.3, as before.
+            assert_eq!(update(&one, "2.0.2", true).as_deref(), Some("v0.4.1-nightly.20261127"));
+            assert_eq!(update(&one, "2.0.3", false).as_deref(), Some("v0.4.0"));
+            // One left behind until after 0.4.1 is out picks one of its nightlies over it (the
+            // old order has nightlies after their version): a step on the way, as that
+            // nightly has the new order and goes on to 0.4.1.
+            let released = feed(&[release("v0.4.1", false), release("v0.4.1-nightly.20261128", true)]);
+            assert_eq!(update(&released, "0.4.0-nightly.20261126", true).as_deref(), Some("v0.4.1-nightly.20261128"));
+            assert_eq!(super::update(&released, "0.4.1-nightly.20261128", true).as_deref(), Some("v0.4.1"));
+            // Once those are gone from the feed, straight on to the next ones.
+            let later = feed(&[release("v0.4.2-nightly.20261210", true), release("v0.4.1", false)]);
+            assert_eq!(update(&later, "0.4.0-nightly.20261126", true).as_deref(), Some("v0.4.2-nightly.20261210"));
+        }
     }
 }

@@ -6,8 +6,9 @@ likes-removed = { $count ->
    *[other] Removed { $count } likes
 }
 
-# An AirPlay speaker picked as the output device wouldn't play; the music stays on this
-# computer. { $reason } is one of the airplay- lines below, starting in lower case.
+# An AirPlay, Chromecast or DLNA speaker picked as the output device wouldn't play; the
+# music stays on this computer. { $reason } is one of the airplay-, cast- or dlna- lines
+# below, starting in lower case.
 airplay-couldnt-play = Couldn't play on { $name }: { $reason }
 airplay-unreachable = it couldn't be reached
 airplay-busy = it's busy playing from another device
@@ -20,6 +21,17 @@ airplay-clock-ports-linux = its clock comes on UDP ports 319 and 320, which Linu
 airplay-failed = something went wrong
 # The AirPlay speaker playing hung up (turned off, or another device took it over).
 airplay-lost = Lost the AirPlay speaker
+# Why a Chromecast (Google Cast) speaker wouldn't play, as the airplay- lines above.
+cast-refused = it won't start playing (if it's in a stereo pair or group, pick that instead)
+cast-unreachable = it couldn't reach this computer (a firewall may be blocking it)
+# The Chromecast speaker playing hung up (turned off, or another device took it over).
+cast-lost = Lost the Chromecast speaker
+# Why a DLNA speaker (a TV, a smart monitor or a network speaker) wouldn't play, as the
+# airplay- lines above. Many TVs ask on their screen whether to allow the computer.
+dlna-refused = it won't play from this computer (if it asks on its screen, allow it there)
+# The DLNA speaker playing stopped by itself: turned off, stopped with its own remote, or
+# playing something else.
+dlna-lost = The DLNA speaker stopped playing
 
 ## Recognize song: the card by the player bar while it listens to what the computer
 ## plays, and with what Shazam heard.
@@ -55,3 +67,6 @@ recognize-play = Play
 recognize-playlist = Add to playlist
 recognize-cancel = Cancel
 recognize-dismiss = Dismiss
+toast-lyrics-saved = Lyrics saved
+toast-lyrics-reset-failed = Couldn't reset the lyrics
+toast-sing-on-cpu = Sing failed on the graphics card. It runs on the CPU now, which is slower.

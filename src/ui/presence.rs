@@ -60,12 +60,17 @@ fn rest(app: &App, ui: &mut Ui, prefs: &mut Prefs) {
     let on = !prefs.hide_details;
     settings_section(ui, crate::tr!("discord-status"), None, None, |ui| {
         ui.add_enabled_ui(on, |ui| {
-            setting_row(ui, crate::tr!("discord-status-text"), Some(crate::tr!("discord-status-text-desc")), |ui| {
+            let desc = match prefs.status {
+                Status::Both => crate::tr!("discord-status-both-desc"),
+                _ => crate::tr!("discord-status-text-desc"),
+            };
+            setting_row(ui, crate::tr!("discord-status-text"), Some(desc), |ui| {
                 let lines = prefs.lines;
                 let label = |s: Status| match s {
                     Status::Name => crate::tr!("discord-app-name").to_owned(),
                     Status::Line1 => format!("{} · {}", crate::tr!("discord-line-one"), lines[0].label()),
                     Status::Line2 => format!("{} · {}", crate::tr!("discord-line-two"), lines[1].label()),
+                    Status::Both => format!("{} + {}", crate::tr!("discord-line-one"), crate::tr!("discord-line-two")),
                 };
                 dropdown(ui, crate::tr!("discord-status-text"), &mut prefs.status, &Status::ALL, label);
             });
@@ -166,6 +171,9 @@ fn dropdown<T: Copy + PartialEq>(ui: &mut Ui, name: &str, value: &mut T, all: &[
             if option_row(ui, &label(v), v == *value).clicked() {
                 *value = v;
                 ui.close();
+                // The row, its description and the preview above it are drawn before this
+                // choice, so ask for the frame that shows it.
+                ui.ctx().request_repaint();
             }
         }
     });
@@ -214,14 +222,15 @@ fn name_field(ui: &mut Ui, name: &mut String) {
         .desired_width(inner.width());
     let resp = ui.put(inner, edit);
     let focus = theme::anim_bool(ui.ctx(), resp.id.with("focus"), resp.has_focus(), 0.15);
-    ui.painter().set(bg, egui::Shape::rect_filled(rect, 10.0, theme::glass(0.08 + 0.03 * focus)));
+    ui.painter().set(bg, egui::Shape::rect_filled(rect, theme::corner(10.0), theme::glass(0.08 + 0.03 * focus)));
 }
 
 /// Shown with nothing playing.
 fn example(app_icon: &'static str) -> Presence {
     let now = crate::unix_ms() as i64;
     Presence {
-        video_id: String::new(),
+        // Only for its links to be there: this one is never sent.
+        video_id: "example".into(),
         title: crate::tr!("discord-song-title").into(),
         artist: crate::tr!("ui-artist").into(),
         artist_id: None,
@@ -233,6 +242,7 @@ fn example(app_icon: &'static str) -> Presence {
         start_ms: now - 79_000,
         end_ms: Some(now + 126_000),
         paused: false,
+        live: false,
         jam: None,
     }
 }
@@ -362,7 +372,11 @@ fn profile_card(ui: &mut Ui, c: &Card, width: f32) {
     if let Some(art) = &c.art {
         let r = Rect::from_min_size(pos2(x, y), Vec2::splat(ART));
         ui.painter().rect_filled(r, 8.0, theme::glass(0.08));
-        widgets::paint_remote(ui, art, r, 8.0, full_uv(), Color32::WHITE);
+        if crate::covers::hidden() {
+            widgets::cover_note(ui, r);
+        } else {
+            widgets::paint_remote(ui, art, r, 8.0, full_uv(), Color32::WHITE);
+        }
         if let Some(pic) = &c.badge {
             let b = Rect::from_center_size(r.right_bottom() - vec2(3.0, 3.0), Vec2::splat(22.0));
             ui.painter().circle_filled(b.center(), 13.5, Color32::from_black_alpha(200));
@@ -370,6 +384,7 @@ fn profile_card(ui: &mut Ui, c: &Card, width: f32) {
             // The app icon's badge is in the app: the website may not serve it yet.
             match crate::appicon::Variant::by_badge_url(&pic.url) {
                 Some(v) => egui::Image::from_bytes(format!("bytes://discord-badge/{}.png", v.id), v.badge).corner_radius(11.0).paint_at(ui, b),
+                None if crate::covers::hidden() => widgets::cover_note(ui, b),
                 None => widgets::paint_remote(ui, &pic.url, b, 11.0, full_uv(), Color32::WHITE),
             }
         }
@@ -419,7 +434,7 @@ fn member_row(ui: &mut Ui, c: &Card, name: &str, avatar: Option<&str>, width: f3
     widgets::text_at(ui, pos2(x, rect.top() + 8.0), name, theme::semibold(14.0), theme::text(), w);
     let y = rect.top() + 36.0;
     widgets::icon_at(ui, pos2(x + 6.0, y), icon::MUSIC, 12.0, GREEN);
-    widgets::text_at(ui, pos2(x + 17.0, y - 8.0), &c.member_text(), theme::regular(12.5), theme::text_dim(), w - 17.0);
+    widgets::text_at(ui, pos2(x + 17.0, y - 8.0), c.status_text(), theme::regular(12.5), theme::text_dim(), w - 17.0);
 }
 
 fn full_uv() -> Rect {

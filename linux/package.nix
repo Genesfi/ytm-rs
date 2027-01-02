@@ -11,8 +11,8 @@
   fontconfig,
   glib-networking,
   gsettings-desktop-schemas,
+  gst_all_1,
   gtk3,
-  libayatana-appindicator,
   libGL,
   libx11,
   libxkbcommon,
@@ -21,6 +21,7 @@
   libxrandr,
   openssl,
   pulseaudio,
+  sqlite,
   vulkan-loader,
   wayland,
   webkitgtk_4_1,
@@ -51,8 +52,11 @@ rustPlatform.buildRustPackage {
     fontconfig
     glib-networking
     gsettings-desktop-schemas
+    # WebKitGTK plays sound through GStreamer; wrapGAppsHook3 puts these plugins on its
+    # path. Without the good ones, sign-in freezes at Google's captcha (#625).
+    gst_all_1.gst-plugins-base
+    gst_all_1.gst-plugins-good
     gtk3
-    libayatana-appindicator
     libGL
     libx11
     libxkbcommon
@@ -60,6 +64,7 @@ rustPlatform.buildRustPackage {
     libxi
     libxrandr
     openssl
+    sqlite
     vulkan-loader
     wayland
     webkitgtk_4_1
@@ -71,7 +76,6 @@ rustPlatform.buildRustPackage {
     gappsWrapperArgs+=(
       --prefix LD_LIBRARY_PATH : "${
         lib.makeLibraryPath [
-          libayatana-appindicator
           libGL
           libx11
           libxkbcommon
@@ -87,15 +91,23 @@ rustPlatform.buildRustPackage {
     )
   '';
 
+  # nixpkgs' OpenSSL, not the copy the other Linux builds compile in (Cargo.toml).
+  env.OPENSSL_NO_VENDOR = "1";
+
   postInstall = ''
     install -Dm644 linux/ytm-rs.desktop $out/share/applications/ytm-rs.desktop
     install -Dm644 assets/icon/icon.png $out/share/icons/hicolor/256x256/apps/ytm-rs.png
     install -Dm644 LICENSE $out/share/licenses/ytm-rs/LICENSE
   '';
 
+  checkFlags = [
+    # requires network
+    "--skip=sources::tests::the_proxys_own_name_may_lead_home"
+  ];
+
   meta = {
-    description = "Native YouTube Music client";
-    homepage = "https://github.com/grapedjuice/ytm-rs";
+    description = "Aeri, a native YouTube Music client";
+    homepage = "https://github.com/grapedjuice/aeri";
     license = lib.licenses.gpl3Only;
     mainProgram = "ytm-rs";
     platforms = lib.platforms.linux;

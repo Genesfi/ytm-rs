@@ -77,7 +77,11 @@ fn run(rx: Receiver<Song>) {
     while let Ok(song) = rx.recv() {
         // Skipping through songs: only the one that stays.
         std::thread::sleep(Duration::from_millis(300));
-        let song = rx.try_iter().last().unwrap_or(song);
+        let mut song = rx.try_iter().last().unwrap_or(song);
+        // Covers may have been hidden while it waited.
+        if crate::covers::hidden() {
+            song.cover = None;
+        }
         #[cfg(any(windows, target_os = "linux"))]
         if let Err(e) = os.show(&song) {
             log::warn!("song notification: {e}");
@@ -87,8 +91,7 @@ fn run(rx: Receiver<Song>) {
     }
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
-fn xml_escape(s: &str) -> String {
+pub fn xml_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         match c {
@@ -256,7 +259,7 @@ mod os {
                 hints.insert("image-path".into(), Variant(Box::new(cover.to_string_lossy().into_owned())));
             }
             let proxy = bus.with_proxy(DEST, PATH, Duration::from_secs(5));
-            let res: Result<(u32,), _> = proxy.method_call(DEST, "Notify", ("ytm-rs", self.last, "ytm-rs", song.title.as_str(), body.as_str(), Vec::<String>::new(), hints, -1i32));
+            let res: Result<(u32,), _> = proxy.method_call(DEST, "Notify", ("Aeri", self.last, "ytm-rs", song.title.as_str(), body.as_str(), Vec::<String>::new(), hints, -1i32));
             match res {
                 Ok((id,)) => {
                     self.last = id;

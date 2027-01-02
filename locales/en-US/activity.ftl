@@ -1,7 +1,6 @@
 ### Status messages and notifications.
 
 status-link-copied = Link copied
-status-copied = Copied to clipboard
 status-artist-blocked = Artist blocked: { $name }
 status-artist-unblocked = Artist unblocked: { $name }
 status-song-blocked = Song blocked: { $title }
@@ -10,6 +9,8 @@ status-blocked-skipped = Skipped blocked: { $name }
 status-starting-playback = Starting playback…
 status-playing-next = Playing next
 status-added-queue = Added to queue
+# In the system's list of what keeps the computer awake, while music plays.
+status-keeping-awake = Playing music
 status-removed-queue = Removed from queue
 status-cleared-queue = Queue cleared
 status-removed-playlist = Removed from playlist
@@ -32,8 +33,17 @@ status-uploading = Uploading tracks: { $count }…
 status-liking = Liking tracks: { $count }…
 status-downloading = Downloading “{ $title }”
 status-downloaded = Downloaded “{ $title }”
+status-playlist-exported = Exported “{ $title }”
+status-export-repeated-page = YouTube Music sent the same page of this playlist twice, so it wasn't exported. Try again later.
+status-deleted = Deleted “{ $title }”
 status-playlist-loading = This playlist is still loading. Try again in a moment.
 status-playlist-reload = YouTube Music didn't say where these songs are in the playlist. Reload it and try again.
+# Songs that had a speed, effects and equalizer of their own, and now play with the usual ones.
+status-song-sound-forgotten =
+    { $count ->
+        [one] Forgot this song's own sound
+       *[other] Forgot { $count } songs' own sound
+    }
 status-queue-changed = The queue changed since, so that can't be undone
 status-video-unavailable = This video can't be shown
 status-upload-deleted = Deleted from your uploads

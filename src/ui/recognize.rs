@@ -9,7 +9,7 @@ use std::time::Duration;
 use egui::{Color32, Pos2, Rect, Sense, Stroke, Ui, Vec2, ViewportBuilder, ViewportCommand, ViewportId, pos2};
 
 use super::widgets::{self, icon_at, named, paint_cover};
-use super::{Action, App, Page, mini, shell};
+use super::{Action, App, LibTab, Page, mini, shell};
 use crate::audio::AudioCmd;
 use crate::model::Track;
 use crate::recognize::{BARS, Phase, Problem};
@@ -62,7 +62,7 @@ pub(super) fn start(app: &mut App) {
     }
     // Canceled and started again before a frame went by: still ours, paused.
     let kept = app.recognizing.paused.take().filter(|p| app.current_id() == Some(p.id.as_str()));
-    let pause = kept.is_none() && app.playing() && !app.jam.active();
+    let pause = kept.is_none() && app.playing() && !app.jam.active() && !app.phone_plays();
     let settling = pause || kept.as_ref().is_some_and(|p| !p.settled);
     app.recognizing = Recognizing { paused: kept, ..Default::default() };
     let skip = if settling { PAUSE_SETTLES } else { Duration::ZERO };
@@ -92,7 +92,7 @@ pub(super) fn tick(app: &mut App, ctx: &egui::Context) {
         // Canceled while listening: our song again, if still paused as we left it (or the
         // pause isn't through yet: this comes after it).
         if app.recognizing.paused.take().is_some_and(|p| app.current_id() == Some(p.id.as_str()) && (!p.settled || !app.playing())) {
-            app.audio.send(AudioCmd::Resume);
+            play_on(app);
         }
         app.recognizing.answered = None;
         app.recognizing.acted = None;
@@ -124,7 +124,7 @@ pub(super) fn tick(app: &mut App, ctx: &egui::Context) {
         _ if matches!(phase, Phase::Listening { .. } | Phase::Identifying) => {}
         None => answer(app, phase, now),
         // Played or added: gone once faded, the app coming up for the picker or not.
-        Some(_) if r.acted.is_some_and(|at| now - at > ACTED_HOLD + FADE) => app.recognize.close(),
+        Some(_) if r.acted.is_some_and(|at| now - at > ACTED_HOLD + theme::secs(FADE)) => app.recognize.close(),
         Some(_) if r.acted.is_some() => ctx.request_repaint(),
         // Seen in the app now, as the search it opened.
         Some(_) if back => app.recognize.close(),
@@ -133,19 +133,34 @@ pub(super) fn tick(app: &mut App, ctx: &egui::Context) {
     }
 }
 
+/// Our song again, paused for listening: opened anew if its stream broke off meanwhile (a
+/// seek that failed), which leaves nothing in the player to resume. In a jam the host decides.
+fn play_on(app: &mut App) {
+    if app.resume_at.is_some() && !app.jam.guest() && !app.phone_plays() {
+        app.toggle();
+    } else {
+        app.resume_play();
+    }
+}
+
 /// What it found plays, if it paused ours (and no jam started meanwhile); else ours plays
-/// again. A guess doesn't play: without a sure match, the card shows YouTube Music's top hit
-/// to play, as itself. The search for what Shazam named opens too.
+/// again. A guess doesn't play: without a sure match, the card shows what Shazam named, with
+/// a search for it, and no song to play. The search for what Shazam named opens too.
 fn answer(app: &mut App, phase: Phase, now: f64) {
     app.recognizing.answered = Some(now);
     let ours = app.recognizing.paused.take().is_some() && !app.jam.active();
     let found = match phase {
         Phase::Found(t) => {
+            app.recognized.add((*t).clone());
+            // Picks are by row number, and it goes in above them.
+            if app.selection.page == Some(Page::Library(LibTab::Recognized)) {
+                app.selection.clear();
+            }
             app.actions.push(Action::Go(Page::Search(format!("{} {}", t.title, t.artist_line()))));
             // Explicit ones hidden: it wouldn't play, so ours does.
             Some(t).filter(|t| !(app.hide_explicit && t.explicit))
         }
-        Phase::Unsure(h, _) => {
+        Phase::Unsure(h) => {
             app.actions.push(Action::Go(Page::Search(format!("{} {}", h.title, h.artist))));
             None
         }
@@ -153,7 +168,7 @@ fn answer(app: &mut App, phase: Phase, now: f64) {
     };
     match found {
         Some(t) if ours => app.actions.push(Action::Play(vec![*t], 0)),
-        _ if ours => app.audio.send(AudioCmd::Resume),
+        _ if ours => play_on(app),
         _ => {}
     }
 }
@@ -161,7 +176,7 @@ fn answer(app: &mut App, phase: Phase, now: f64) {
 /// The card's opacity: 1 until it fades after Play or Add to playlist.
 fn opacity(app: &App, ctx: &egui::Context) -> f32 {
     let Some(at) = app.recognizing.acted else { return 1.0 };
-    let t = ((ctx.input(|i| i.time) - at - ACTED_HOLD) / FADE).clamp(0.0, 1.0) as f32;
+    let t = ((ctx.input(|i| i.time) - at - ACTED_HOLD) / theme::secs(FADE)).clamp(0.0, 1.0) as f32;
     1.0 - t * t * (3.0 - 2.0 * t)
 }
 
@@ -233,7 +248,7 @@ pub(super) fn inline(app: &mut App, ctx: &egui::Context) {
 
 /// What the card shows.
 struct View {
-    /// What it found (or the top hit for what Shazam heard).
+    /// What it found, sure of it.
     track: Option<Track>,
     title: String,
     line: String,
@@ -251,13 +266,13 @@ struct View {
 fn view(app: &App) -> Option<View> {
     let phase = app.recognize.phase()?;
     let track = match &phase {
-        Phase::Found(t) | Phase::Unsure(_, Some(t)) => Some((**t).clone()),
+        Phase::Found(t) => Some((**t).clone()),
         _ => None,
     };
     let (title, line): (String, String) = match (&phase, &track) {
         // What Play and Add to playlist would take, not what Shazam named.
         (_, Some(t)) => (t.title.clone(), t.artist_line()),
-        (Phase::Unsure(h, _), _) => (h.title.clone(), h.artist.clone()),
+        (Phase::Unsure(h), _) => (h.title.clone(), h.artist.clone()),
         (Phase::Listening { hearing: false }, _) => (tr!("recognize-waiting").into(), tr!("recognize-waiting-line").into()),
         (Phase::Listening { hearing: true }, _) => (tr!("recognize-listening").into(), tr!("recognize-listening-line").into()),
         (Phase::Identifying, _) => (tr!("recognize-identifying").into(), tr!("recognize-identifying-line").into()),
@@ -272,7 +287,7 @@ fn view(app: &App) -> Option<View> {
     Some(View {
         failed: matches!(phase, Phase::Failed(_) | Phase::NoMatch),
         busy: matches!(phase, Phase::Listening { .. } | Phase::Identifying),
-        played: track.as_ref().is_some_and(|t| app.current_id() == Some(t.id.as_str())),
+        played: track.as_ref().is_some_and(|t| app.playing_song().is(&t.id)),
         playable: track.as_ref().is_some_and(|t| !(app.hide_explicit && t.explicit)),
         bars: app.recognizing.bars,
         track,

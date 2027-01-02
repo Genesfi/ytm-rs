@@ -17,7 +17,7 @@ pub fn button(ui: &mut Ui, c: &mut Color32, name: &str) {
     let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered() || resp.has_focus() || open, 0.12);
     ui.painter().circle_filled(rect.center(), 11.0, *c);
     ui.painter().circle_stroke(rect.center(), 14.0, Stroke::new(1.5, theme::glass(0.18 + 0.27 * h)));
-    egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| picker(ui, resp.id, c));
+    widgets::menu_popup(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| picker(ui, resp.id, c));
 }
 
 fn picker(ui: &mut Ui, id: Id, c: &mut Color32) {
@@ -76,7 +76,7 @@ fn picker(ui: &mut Ui, id: Id, c: &mut Color32) {
     let sv_tex = gradient(ui, id.with("sv-tex"), h, [48, 48], |x, y| from_hsv([h, x, 1.0 - y]));
     egui::Image::from_texture(&sv_tex).corner_radius(theme::menu_item_radius()).paint_at(ui, sv_rect);
     let hue_tex = gradient(ui, id.with("hue-tex"), 0.0, [192, 1], |x, _| from_hsv([x, 1.0, 1.0]));
-    egui::Image::from_texture(&hue_tex).corner_radius(7.0).paint_at(ui, hue_rect);
+    egui::Image::from_texture(&hue_tex).corner_radius(theme::menu_item_radius()).paint_at(ui, hue_rect);
     knob(ui, sv_rect, pos2(sv_rect.left() + s * sv_rect.width(), sv_rect.bottom() - v * sv_rect.height()), *c);
     knob(ui, hue_rect, pos2(hue_rect.left() + h * hue_rect.width(), hue_rect.center().y), from_hsv([h, 1.0, 1.0]));
 }

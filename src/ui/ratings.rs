@@ -10,6 +10,7 @@ use crate::model::Track;
 use crate::theme;
 use crate::ytm::SongRating;
 
+use super::lists::LIKED_MUSIC;
 use super::{Action, App, widgets};
 
 const MAX_READS: usize = 3;
@@ -22,6 +23,9 @@ const REFRESH_AFTER: f64 = 600.0;
 pub(super) const MIN_UNLIKE_MS: f32 = 200.0;
 pub(super) const MAX_UNLIKE_MS: f32 = 3000.0;
 pub(super) const DEFAULT_UNLIKE_MS: f32 = 600.0;
+/// How long the pointer rests on a heart before its song's like count is asked for: going
+/// down a list doesn't ask for every row.
+const LIKES_REST: f64 = 0.3;
 const UNLIKE_MS: &str = "ratings_unlike_hold_ms";
 
 pub(super) struct Settings {
@@ -121,7 +125,7 @@ impl UnlikeHold {
                 self.phase = HoldPhase::Returning { since: now, from: 1.0 };
             }
             HoldPhase::Returning { since, from } => {
-                self.progress = from * (1.0 - (now - since).clamp(0.0, 1.0) as f32);
+                self.progress = from * (1.0 - ((now - since) / theme::secs(1.0)).clamp(0.0, 1.0) as f32);
                 if clicked {
                     self.hint_until = now + 3.0;
                 }
@@ -250,7 +254,7 @@ pub(super) fn unlike_hint(ui: &Ui, response: &Response) {
     let left = (anchor.center().x - size.x / 2.0).min(screen.right() - size.x - 4.0).max(screen.left() + 4.0);
     let top = (anchor.top() - size.y - 4.0).max(screen.top() + 4.0);
     let rect = Rect::from_min_size(pos2(left, top), size);
-    painter.rect_filled(rect, 7.0, theme::menu_fill_solid());
+    painter.rect_filled(rect, theme::corner(7.0), theme::menu_fill_solid());
     painter.galley(rect.min + vec2(8.0, 4.0), g, text);
     ctx.move_to_top(layer);
 }
@@ -258,6 +262,72 @@ pub(super) fn unlike_hint(ui: &Ui, response: &Response) {
 pub(super) fn unlike_heart(ui: &Ui, center: egui::Pos2, size: f32, fill: f32, outline: Color32, color: Color32, progress: f32) {
     let gray = theme::with_alpha(theme::text_dim(), f32::from(outline.a()) / 255.0);
     widgets::heart(ui, center, size, fill * (1.0 - progress), theme::lerp_color(outline, gray, progress), theme::lerp_color(color, gray, progress));
+}
+
+/// The heart the pointer is on, kept in egui's data while it's there: most hearts are drawn
+/// without the app at hand.
+#[derive(Clone, Default)]
+struct HeartHover {
+    /// The song whose heart was drawn under the pointer since the last look.
+    on: Option<String>,
+    rest: Option<HeartRest>,
+}
+
+/// The pointer's stay on one song's heart.
+#[derive(Clone)]
+struct HeartRest {
+    id: String,
+    since: f64,
+    /// Asked for during this stay: a lookup that failed isn't repeated until the next.
+    asked: bool,
+    likes: Option<u64>,
+}
+
+impl HeartRest {
+    /// The stay goes on when it's still the same song's heart, else a new one starts.
+    fn follow(last: Option<Self>, id: String, now: f64) -> Self {
+        last.filter(|rest| rest.id == id).unwrap_or(Self { id, since: now, asked: false, likes: None })
+    }
+
+    /// Seconds until the count is to be asked for, or `None` once it has been.
+    fn wait(&self, now: f64) -> Option<f64> {
+        (!self.asked).then(|| (self.since + LIKES_REST - now).max(0.0))
+    }
+}
+
+fn heart_hover_id() -> Id {
+    Id::unique("heart-likes")
+}
+
+pub(super) fn likes_text(likes: u64) -> String {
+    crate::tr!("player-likes", shown = crate::i18n::count(likes))
+}
+
+/// The tooltip of a heart that rates `video_id`: how many like it once that's known, until
+/// then `fallback`. None over "hold to remove" (`hint`).
+pub(super) fn likes_tip(response: &Response, video_id: &str, fallback: Option<&str>, hint: bool) {
+    let mut likes = None;
+    if response.hovered() {
+        let new = response.ctx.data_mut(|d| {
+            let hover = d.get_temp_mut_or_default::<HeartHover>(heart_hover_id());
+            hover.on = Some(video_id.to_owned());
+            let rest = hover.rest.as_ref().filter(|rest| rest.id == video_id);
+            likes = rest.and_then(|rest| rest.likes);
+            rest.is_none()
+        });
+        // The app looks at the start of the next frame.
+        if new {
+            response.ctx.request_repaint();
+        }
+    }
+    if hint {
+        return;
+    }
+    if let Some(likes) = likes {
+        response.clone().on_hover_text(likes_text(likes));
+    } else if let Some(fallback) = fallback {
+        response.clone().on_hover_text(fallback);
+    }
 }
 
 enum Entry {
@@ -312,11 +382,41 @@ impl Ratings {
         self.entries.clear();
     }
 
+    /// `id`'s rating, read back after a change shown for it didn't go (a music video left
+    /// as it was by an unlike of both versions): over what was shown. No rating read: read
+    /// again when shown.
+    pub fn read_back(&mut self, id: &str, rating: Option<SongRating>) {
+        match rating {
+            Some(rating) => self.confirm(id, rating),
+            None => self.invalidate(id),
+        }
+    }
+
     pub fn get(&self, id: &str) -> Option<SongRating> {
         match self.entries.get(id) {
             Some(Entry::Ready(rating)) => *rating,
             Some(Entry::Confirmed(rating)) => Some(*rating),
             _ => None,
+        }
+    }
+
+    /// Whether `id` should show as liked. A rating changed here, or a like or dislike read
+    /// back, overrides the Liked Music cache, which may not have finished loading. A read
+    /// with no rating doesn't: Liked Music lists a liked music video under its song
+    /// version, which itself reads as unrated.
+    pub fn is_liked(&self, id: &str, liked: &HashSet<String>) -> bool {
+        match self.entries.get(id) {
+            Some(Entry::Confirmed(rating) | Entry::Ready(Some(rating @ (SongRating::Like | SongRating::Dislike)))) => *rating == SongRating::Like,
+            _ => liked.contains(id),
+        }
+    }
+
+    /// What a song row shows for `id`. As with [`Self::is_liked`], a read with no rating
+    /// leaves Liked Music's heart showing.
+    pub fn shown(&self, id: &str, liked: &HashSet<String>) -> Option<SongRating> {
+        match self.entries.get(id) {
+            Some(Entry::Ready(Some(SongRating::Indifferent))) if liked.contains(id) => None,
+            _ => self.get(id),
         }
     }
 
@@ -431,7 +531,7 @@ pub(super) fn row(ui: &Ui, track: &Track, liked: bool, hovered: bool) -> (Option
 }
 
 pub(super) fn player_button(app: &mut App, ui: &Ui, rect: Rect, track: &Track, size: f32, visible: bool) {
-    let disliked = app.ratings.get(&track.id) == Some(SongRating::Dislike);
+    let disliked = app.heard_disliked();
     let name = if disliked { crate::tr!("ui-remove-dislike") } else { crate::tr!("ui-dislike-song") };
     let resp = widgets::named(ui.interact(rect, ui.scope_id().with("dislike"), Sense::click()), name)
         .on_hover_text(name)
@@ -448,6 +548,27 @@ pub(super) fn player_button(app: &mut App, ui: &Ui, rect: Rect, track: &Track, s
 }
 
 impl App {
+    /// Once a frame, before the hearts are drawn: the like count for the one the last frame
+    /// had the pointer on, asked for when it isn't known.
+    pub(super) fn sync_heart_likes(&mut self, ctx: &Context, now: f64) {
+        let Some(hover) = ctx.data_mut(|d| d.remove_temp::<HeartHover>(heart_hover_id())) else { return };
+        let Some(id) = hover.on else { return };
+        let mut rest = HeartRest::follow(hover.rest, id, now);
+        if !self.likes.contains_key(&rest.id)
+            && crate::jam::is_video_id(&rest.id)
+            && let Some(wait) = rest.wait(now)
+        {
+            if wait > 0.0 {
+                ctx.request_repaint_after(Duration::from_secs_f64(wait));
+            } else {
+                rest.asked = true;
+                self.request_watch_info(rest.id.clone());
+            }
+        }
+        rest.likes = self.likes.get(&rest.id).copied().flatten();
+        ctx.data_mut(|d| d.insert_temp(heart_hover_id(), HeartHover { on: None, rest: Some(rest) }));
+    }
+
     // Run during painting, so a logic-only tick cannot consume the visible
     // tracks before the next frame has a chance to report them again.
     pub(super) fn sync_ratings(&mut self, ctx: &Context, now: f64) {
@@ -455,32 +576,33 @@ impl App {
         let visible = ctx.data_mut(|d| std::mem::take(&mut d.get_temp_mut_or_default::<Rows>(rows_id()).visible));
         let enabled = self.logged_in && (settings.list_icons || settings.dim_disliked);
         let mut wanted = Vec::new();
-        let playing = self.playing_id().filter(|id| self.logged_in && settings.player_button && !id.is_empty());
-        let changed = playing.map(|id| (id, self.generation)) != self.ratings.playing.as_ref().map(|(id, g)| (id.as_str(), *g));
+        let playing = self.playing_id().filter(|id| self.logged_in && !id.is_empty()).map(str::to_owned);
+        let listed = self.current_id().filter(|id| self.logged_in && !id.is_empty() && Some(*id) != playing.as_deref()).map(str::to_owned);
+        let changed = playing.as_deref().map(|id| (id, self.generation)) != self.ratings.playing.as_ref().map(|(id, g)| (id.as_str(), *g));
         if changed {
-            self.ratings.playing = playing.map(|id| (id.to_owned(), self.generation));
-            if let Some((id, _)) = &self.ratings.playing
-                && !matches!(self.ratings.entries.get(id), Some(Entry::Confirmed(_)))
-            {
-                self.ratings.entries.remove(id);
+            self.ratings.playing = playing.clone().map(|id| (id, self.generation));
+            for id in [&playing, &listed].into_iter().flatten() {
+                if !matches!(self.ratings.entries.get(id), Some(Entry::Confirmed(_))) {
+                    self.ratings.entries.remove(id);
+                }
             }
         }
-        if let Some((id, _)) = &self.ratings.playing {
-            wanted.push(id.clone());
-        }
+        let liked_whole = self.lists.get(LIKED_MUSIC).is_some_and(|o| o.complete);
+        let playing = self.ratings.playing.as_ref().map(|(id, _)| id.as_str());
+        let always = player_reads(&mut wanted, playing, listed.as_deref(), settings.player_button || self.remote_enabled, &self.liked, liked_whole);
         if enabled {
             wanted.extend(visible);
         }
         // A liked song can't also be disliked: its rating is known without asking, which
-        // spares a request for every row of Liked Music. What's playing is always asked.
+        // spares a request for every row of Liked Music.
         let fetch: Vec<String> = wanted
             .iter()
             .enumerate()
-            .filter(|(i, id)| (*i == 0 && self.ratings.playing.is_some()) || !self.liked.contains(*id))
+            .filter(|(i, id)| *i < always || !self.liked.contains(*id))
             .map(|(_, id)| id.clone())
             .collect();
         self.ratings.sync(&self.backend, ctx, now, &fetch);
-        let mut ratings: HashMap<_, _> = wanted.iter().filter_map(|id| Some((id.clone(), self.ratings.get(id)?))).collect();
+        let mut ratings: HashMap<_, _> = wanted.iter().filter_map(|id| Some((id.clone(), self.ratings.shown(id, &self.liked)?))).collect();
         ratings.extend(self.pending_unlikes().iter().map(|id| (id.clone(), SongRating::Indifferent)));
         ctx.data_mut(|d| d.insert_temp(rows_id(), Rows {
             enabled,
@@ -491,6 +613,25 @@ impl App {
             visible: Vec::new(),
         }));
     }
+}
+
+/// The player's songs whose ratings are wanted, put first in `wanted`; returns how many of
+/// them are asked even when liked. What's playing always is, for the dislike button or a
+/// remote. Otherwise only a heart that Liked Music can't tell is asked for: a song not in
+/// it while not all of it is here, as when one resumes before it loads (#933).
+fn player_reads(wanted: &mut Vec<String>, playing: Option<&str>, listed: Option<&str>, button: bool, liked: &HashSet<String>, liked_whole: bool) -> usize {
+    let unknown = |id: &str| !liked_whole && !liked.contains(id);
+    let mut always = 0;
+    if let Some(id) = playing
+        && (button || unknown(id))
+    {
+        wanted.push(id.to_owned());
+        always = usize::from(button);
+    }
+    if let Some(id) = listed.filter(|id| unknown(id)) {
+        wanted.push(id.to_owned());
+    }
+    always
 }
 
 #[cfg(test)]
@@ -570,12 +711,90 @@ mod tests {
     }
 
     #[test]
+    fn a_heart_asks_for_its_likes_once_the_pointer_has_rested_on_it() {
+        let mut rest = HeartRest::follow(None, "first".into(), 10.0);
+        assert!(rest.wait(10.0).is_some_and(|wait| wait > 0.29));
+        // Another song's heart: the wait starts over.
+        rest = HeartRest::follow(Some(rest), "second".into(), 10.25);
+        assert!(rest.wait(10.25).is_some_and(|wait| wait > 0.29));
+        rest = HeartRest::follow(Some(rest), "second".into(), 10.5);
+        assert!(rest.wait(10.5).is_some_and(|wait| wait > 0.0));
+        rest = HeartRest::follow(Some(rest), "second".into(), 10.6);
+        assert_eq!(rest.wait(10.6), Some(0.0));
+        // Asked: not again however long it stays, even when nothing came back.
+        rest.asked = true;
+        rest = HeartRest::follow(Some(rest), "second".into(), 60.0);
+        assert_eq!(rest.wait(60.0), None);
+        // Left and come back to: that's another stay.
+        assert_eq!(HeartRest::follow(None, "second".into(), 61.0).wait(62.0), Some(0.0));
+    }
+
+    #[test]
+    fn a_heart_tells_its_likes_or_what_it_said_before() {
+        use egui::{Event, Pos2, RawInput, Shape};
+
+        let rect = Rect::from_min_size(pos2(20.0, 20.0), vec2(30.0, 30.0));
+        // The tooltip of the heart that rates "song", with `known` the last count looked up.
+        let tip = |known: Option<(&str, Option<u64>)>, fallback: Option<&str>, hint: bool| {
+            let ctx = Context::default();
+            crate::theme::install_fonts(&ctx, "", &[]);
+            let mut shown = Vec::new();
+            for (i, events) in [vec![Event::PointerMoved(rect.center())], vec![], vec![], vec![]].into_iter().enumerate() {
+                if let Some((id, likes)) = known {
+                    let rest = HeartRest { id: id.to_owned(), since: 0.0, asked: true, likes };
+                    ctx.data_mut(|d| d.insert_temp(heart_hover_id(), HeartHover { on: None, rest: Some(rest) }));
+                }
+                let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 300.0))), time: Some(i as f64), events, ..Default::default() };
+                let mut output = ctx.run_ui(input, |ui| {
+                    let response = ui.interact(rect, Id::unique("heart"), Sense::click());
+                    likes_tip(&response, "song", fallback, hint);
+                });
+                output.textures_delta.clear();
+                shown = output.shapes.iter().filter_map(|s| match &s.shape {
+                    Shape::Text(t) => Some(t.galley.text().to_owned()),
+                    _ => None,
+                }).collect();
+            }
+            let hover = ctx.data(|d| d.get_temp::<HeartHover>(heart_hover_id()));
+            assert_eq!(hover.and_then(|h| h.on).as_deref(), Some("song"), "the app is told which heart it is");
+            shown
+        };
+        let count = vec![likes_text(69_700)];
+        let label = vec!["Like".to_owned()];
+        assert_eq!(tip(Some(("song", Some(69_700))), Some("Like"), false), count);
+        assert_eq!(tip(Some(("song", Some(69_700))), None, false), count);
+        // Hidden, not known yet, or another song's.
+        assert_eq!(tip(Some(("song", None)), Some("Like"), false), label);
+        assert_eq!(tip(None, Some("Like"), false), label);
+        assert_eq!(tip(Some(("other", Some(5))), Some("Like"), false), label);
+        assert!(tip(None, None, false).is_empty());
+        assert!(tip(Some(("song", Some(69_700))), Some("Like"), true).is_empty(), "over hold to remove");
+    }
+
+    #[test]
     fn skipping_after_a_dislike_is_opt_in() {
         assert!(!Settings::load(|_| None).skip_disliked);
         for value in ["0", "1"] {
             let settings = Settings::load(|key| (key == "ratings_skip_disliked").then(|| value.to_owned()));
             assert_eq!(settings.skip_disliked, value == "1");
         }
+    }
+
+    #[test]
+    fn a_music_video_left_alone_by_an_unlike_shows_as_it_was_read() {
+        let liked: HashSet<String> = ["video".to_owned()].into();
+        let mut ratings = Ratings::default();
+        // Unliking both versions shows both unrated at once.
+        ratings.confirm("video", SongRating::Indifferent);
+        ratings.read_back("video", Some(SongRating::Dislike));
+        assert_eq!(ratings.get("video"), Some(SongRating::Dislike));
+        assert_eq!(ratings.shown("video", &liked), Some(SongRating::Dislike));
+        assert!(!ratings.is_liked("video", &liked));
+        // Read with no rating: nothing assumed for it any more, so it's read again.
+        ratings.confirm("video", SongRating::Indifferent);
+        ratings.read_back("video", None);
+        assert!(!ratings.entries.contains_key("video"));
+        assert!(ratings.is_liked("video", &liked), "Liked Music's word until it's read");
     }
 
     #[test]
@@ -615,6 +834,18 @@ mod tests {
     }
 
     #[test]
+    fn a_row_keeps_the_heart_of_a_liked_video_read_as_unrated() {
+        let mut ratings = Ratings::default();
+        let liked = HashSet::from(["video".to_owned()]);
+        ratings.entries.insert("video".into(), Entry::Reading { round: 1, retry_on_failure: false });
+        ratings.finish("video".into(), 1, Some(SongRating::Indifferent), 0.0);
+        assert_eq!(ratings.shown("video", &liked), None, "Liked Music's heart shows");
+        assert_eq!(ratings.shown("video", &HashSet::new()), Some(SongRating::Indifferent));
+        ratings.confirm("video", SongRating::Indifferent);
+        assert_eq!(ratings.shown("video", &liked), Some(SongRating::Indifferent), "unliked here");
+    }
+
+    #[test]
     fn row_rating_shows_liked_music_first_and_prefers_the_fresh_answer() {
         let mut rows = Rows::default();
         assert_eq!(rows.rating("song", true), Some(SongRating::Like));
@@ -622,6 +853,73 @@ mod tests {
         assert_eq!(rows.rating("song", true), Some(SongRating::Dislike));
         rows.ratings.insert("song".into(), SongRating::Indifferent);
         assert_eq!(rows.rating("song", true), Some(SongRating::Indifferent));
+    }
+
+    #[test]
+    fn ratings_is_liked_prefers_known_rating_over_liked_set() {
+        let mut ratings = Ratings::default();
+        let liked = HashSet::from(["cached".to_owned()]);
+        assert!(ratings.is_liked("cached", &liked));
+        assert!(!ratings.is_liked("resumed", &liked));
+
+        // Resumed song whose rating comes back as Like before or without Liked Music loading.
+        ratings.entries.insert("resumed".into(), Entry::Reading { round: 1, retry_on_failure: true });
+        ratings.finish("resumed".into(), 1, Some(SongRating::Like), 0.0);
+        assert!(ratings.is_liked("resumed", &liked));
+
+        // A confirmed unlike or dislike overrides a stale entry in the Liked Music set.
+        ratings.confirm("cached", SongRating::Indifferent);
+        assert!(!ratings.is_liked("cached", &liked));
+        ratings.confirm("cached", SongRating::Dislike);
+        assert!(!ratings.is_liked("cached", &liked));
+    }
+
+    #[test]
+    fn a_liked_video_read_as_unrated_stays_liked_through_its_song_version() {
+        // Liked Music lists a liked music video under its song version (stands_for), and the
+        // video's own read comes back unrated.
+        let mut ratings = Ratings::default();
+        let liked = HashSet::from(["video".to_owned()]);
+        for read in [Some(SongRating::Indifferent), None] {
+            ratings.entries.insert("video".into(), Entry::Reading { round: 1, retry_on_failure: false });
+            ratings.finish("video".into(), 1, read, 0.0);
+            assert!(ratings.is_liked("video", &liked));
+        }
+        ratings.entries.insert("video".into(), Entry::Reading { round: 2, retry_on_failure: false });
+        ratings.finish("video".into(), 2, Some(SongRating::Dislike), 0.0);
+        assert!(!ratings.is_liked("video", &liked));
+    }
+
+    #[test]
+    fn a_failed_dislike_shows_what_it_was_again() {
+        // Disliking confirms at once; failing, the rating is read again and Liked Music shows
+        // meanwhile.
+        let mut ratings = Ratings::default();
+        let liked = HashSet::from(["song".to_owned()]);
+        ratings.confirm("song", SongRating::Dislike);
+        assert!(!ratings.is_liked("song", &liked));
+        ratings.invalidate("song");
+        assert_eq!(ratings.get("song"), None);
+        assert!(ratings.is_liked("song", &liked));
+    }
+
+    #[test]
+    fn the_player_asks_for_a_heart_only_when_liked_music_cannot_tell() {
+        let liked = HashSet::from(["liked".to_owned()]);
+        let reads = |playing, listed, button, whole| {
+            let mut wanted = Vec::new();
+            let always = player_reads(&mut wanted, playing, listed, button, &liked, whole);
+            (wanted, always)
+        };
+        // The dislike button (or a remote) wants what's playing, liked or not.
+        assert_eq!(reads(Some("liked"), None, true, true), (vec!["liked".to_owned()], 1));
+        // Otherwise a liked song needs no read.
+        assert_eq!(reads(Some("liked"), Some("liked"), false, false), (vec![], 0));
+        // Nor does any song once all of Liked Music is here.
+        assert_eq!(reads(Some("other"), Some("other"), false, true), (vec![], 0));
+        // A song not (yet) in it is asked for: playing, or resumed with the queue.
+        assert_eq!(reads(Some("other"), Some("next"), false, false), (vec!["other".to_owned(), "next".to_owned()], 0));
+        assert_eq!(reads(None, Some("next"), true, false), (vec!["next".to_owned()], 0));
     }
 
     #[test]
@@ -661,7 +959,7 @@ mod tests {
         use SongRating::*;
 
         let track = Track { id: "audio".into(), title: "Song".into(), stands_for: Some("video".into()), ..Default::default() };
-        let opts = widgets::RowOpts { number: None, show_album: false, plays_col: false, current: false, playing: false, accent: Color32::RED, time: 0.0, liked: false, added: None, pick: false, selected: None, remove: None, queue_remove: None };
+        let opts = widgets::RowOpts { number: None, playlist_number: None, show_album: false, plays_col: false, plays: None, dur_w: 0.0, current: false, playing: false, accent: Color32::RED, time: 0.0, liked: false, added: None, smart_shuffle: false, pick: false, selected: None, focused: None, remove: None, queue_remove: None, album_artists: false, replays: false, hidden: false, artist_col: false };
         let look = &crate::preset::active().app.row_look;
         // The neutral rating is only known after the account's reply.
         for (rating, icons) in [(None, true), (Some(Indifferent), true), (Some(Like), true), (Some(Dislike), true), (Some(Indifferent), false)] {
@@ -680,12 +978,15 @@ mod tests {
                 let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 400.0))), time: Some(time), events, ..Default::default() };
                 let mut output = ctx.run_ui(input, |ui| {
                     row_middle = ui.cursor().min + vec2(100.0, look.height / 2.0);
-                    slot = ui.cursor().min + vec2(ui.available_width() - 41.0 - look.pad - 52.0 - 14.0, look.height / 2.0);
+                    slot = ui.cursor().min + vec2(ui.available_width() - 41.0 - look.pad - 14.0, look.height / 2.0);
                     played = widgets::track_row(ui, &track, &opts, &mut acts).clicked();
                 });
                 output.textures_delta.clear();
+                // The heart is a texture of its own, the thumbs-down another.
+                let textures = ctx.tex_manager();
                 let heart = output.shapes.iter().any(|s| {
-                    matches!(&s.shape, Shape::LineSegment { points, .. } if points.iter().all(|p| p.distance(slot) < 10.0))
+                    matches!(&s.shape, Shape::Mesh(m) if m.calc_bounds().center().distance(slot) < 1.0
+                        && textures.read().meta(m.texture_id).is_some_and(|m| m.name.starts_with("icon-heart")))
                 });
                 (slot, row_middle, heart, played, acts)
             };

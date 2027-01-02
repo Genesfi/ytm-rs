@@ -7,7 +7,9 @@
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(windows)]
+use std::sync::atomic::AtomicIsize;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -31,12 +33,16 @@ pub enum BridgeEvent {
 /// Main window handle on Windows, used to reliably restore & bring ytm-rs to the
 /// foreground from the system tray or minimized state when FocusGrow / Dynamic Island
 /// requests `toggleMusicWindow`.
+#[cfg(windows)]
 static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
 
 #[cfg(windows)]
 pub fn set_hwnd(hwnd: *mut std::ffi::c_void) {
     MAIN_HWND.store(hwnd as isize, Ordering::Relaxed);
 }
+
+#[cfg(not(windows))]
+pub fn set_hwnd(_hwnd: *mut std::ffi::c_void) {}
 
 #[cfg(windows)]
 pub fn is_foreground_visible() -> bool {
